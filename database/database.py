@@ -1,10 +1,16 @@
+import asyncio
 import csv
+import logging
+import os
 import re
 import aiosqlite
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 DB_PATH = Path("data/community.db")
 CSV_PATH = Path("songs.csv")
+JSON_PATH = Path("songs.json")
 
 
 def parse_level_value(level_raw) -> tuple[int, str]:
@@ -22,11 +28,37 @@ def parse_level_value(level_raw) -> tuple[int, str]:
 
 
 class Database:
-    def __init__(self, db_path=DB_PATH, csv_path=CSV_PATH):
+    def __init__(self, db_path=DB_PATH, csv_path=CSV_PATH, json_path=JSON_PATH):
         self.db_path = Path(db_path)
         self.csv_path = Path(csv_path)
+        self.json_path = Path(json_path)
+
+    async def maybe_auto_update_songs(self):
+        """SONGS_AUTO_UPDATE=1 のときだけ、起動時にマスターデータから
+        songs.json を生成し直す。既定は無効（既存挙動維持）。
+        失敗しても既存の曲データ/DBで起動を続行する。
+        """
+        if os.getenv("SONGS_AUTO_UPDATE") != "1":
+            return
+        from database.song_update import format_diff, update_songs_json
+
+        try:
+            count, diff, warnings = await asyncio.to_thread(
+                update_songs_json,
+                self.json_path,
+                fallback_csv_path=self.csv_path,
+            )
+        except Exception:
+            logger.exception(
+                "曲データの自動更新に失敗しました。既存の曲データで続行します"
+            )
+            return
+        logger.info("曲データを自動更新しました: %d曲\n%s", count, format_diff(diff))
+        for warning in warnings:
+            logger.warning("曲データ自動更新: %s", warning)
 
     async def initialize(self):
+        await self.maybe_auto_update_songs()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         async with aiosqlite.connect(self.db_path) as db:
@@ -63,56 +95,64 @@ class Database:
             """)
             await db.commit()
 
-        await self.import_songs_from_csv()
+        await self.import_songs()
         print("データベースの初期化が完了しました！")
 
-    async def import_songs_from_csv(self):
-        if not self.csv_path.exists():
-            # CSVが無くても既存の曲データは消さない
-            print("songs.csv が見つからないため、曲データの取り込みをスキップしました。")
+    def _load_song_rows(self):
+        """曲データを行リストで読む。songs.json が主形式で、
+        無い場合だけ従来の songs.csv にフォールバックする。
+        どちらも無ければ None（既存の曲データは消さない）。
+        """
+        if self.json_path.exists():
+            from database.song_update import catalog_to_rows, read_songs_json
+
+            return catalog_to_rows(read_songs_json(self.json_path))
+        if self.csv_path.exists():
+            with open(self.csv_path, mode="r", encoding="utf-8") as f:
+                return [row for row in csv.reader(f) if len(row) >= 7]
+        return None
+
+    async def import_songs(self):
+        rows = self._load_song_rows()
+        if rows is None:
+            print("曲データが見つからないため、取り込みをスキップしました。")
             return
 
         async with aiosqlite.connect(self.db_path) as db:
             songs = []
 
-            with open(self.csv_path, mode="r", encoding="utf-8") as f:
-                reader = csv.reader(f)
+            for row in rows:
+                title = row[0].strip()
+                if not title:
+                    continue
 
-                for row in reader:
-                    if len(row) < 7:
+                difficulties = [
+                    ("EXPERT", row[1], row[4]),
+                    ("MASTER", row[2], row[5]),
+                    ("APPEND", row[3], row[6]),
+                ]
+
+                for diff_name, level_str, combo_str in difficulties:
+                    s_lvl = (level_str or "").strip()
+                    if not s_lvl or s_lvl == "-":
                         continue
 
-                    title = row[0].strip()
-                    if not title:
+                    try:
+                        base_lvl, level_label = parse_level_value(s_lvl)
+                    except ValueError:
                         continue
 
-                    difficulties = [
-                        ("EXPERT", row[1], row[4]),
-                        ("MASTER", row[2], row[5]),
-                        ("APPEND", row[3], row[6]),
-                    ]
+                    max_combo = int(combo_str.strip()) if (combo_str or "").strip().isdigit() else 0
 
-                    for diff_name, level_str, combo_str in difficulties:
-                        s_lvl = (level_str or "").strip()
-                        if not s_lvl or s_lvl == "-":
-                            continue
+                    songs.append((
+                        title,
+                        diff_name,
+                        level_label,
+                        base_lvl,
+                        max_combo,
+                    ))
 
-                        try:
-                            base_lvl, level_label = parse_level_value(s_lvl)
-                        except ValueError:
-                            continue
-
-                        max_combo = int(combo_str.strip()) if (combo_str or "").strip().isdigit() else 0
-
-                        songs.append((
-                            title,
-                            diff_name,
-                            level_label,
-                            base_lvl,
-                            max_combo,
-                        ))
-
-            # CSVの更新（レベル変更・新曲追加）が再起動で反映されるようupsertする
+            # 曲データの更新（レベル変更・新曲追加）が再起動で反映されるようupsertする
             await db.executemany("""
                 INSERT INTO songs
                 (title, difficulty, level, base_level, max_combo)
