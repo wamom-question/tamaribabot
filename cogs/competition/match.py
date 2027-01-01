@@ -8,6 +8,8 @@ from discord.ext import commands
 from database.database import DB_PATH, search_songs
 from database.config_store import get_config_value, set_config_value
 from database.guild_scope import guild_id_of
+from database.ocr_client import ocr_enabled
+from database.ocr_ui import start_ocr_input
 from database.game_sessions import (
     delete_state,
     fetch_panel_message,
@@ -730,6 +732,26 @@ class MatchClearTypeView(discord.ui.View):
         self.round_idx = round_idx
         self.target_uid = target_uid
         self.target_name = target_name
+        if ocr_enabled():
+            ocr_btn = discord.ui.Button(label="📷 画像から入力", style=discord.ButtonStyle.primary, row=1)
+            ocr_btn.callback = self.ocr_btn
+            self.add_item(ocr_btn)
+
+    async def ocr_btn(self, interaction: discord.Interaction):
+        async def on_confirm(inter: discord.Interaction, counts):
+            await save_match_user_result(
+                inter, self.match, self.round_idx, self.target_uid, self.target_name,
+                counts.great, counts.good, counts.bad, counts.miss,
+            )
+
+        async def on_manual(inter: discord.Interaction):
+            await inter.response.send_message(
+                "クリア種別を選択してください：",
+                view=MatchClearTypeView(self.match, self.round_idx, self.target_uid, self.target_name),
+                ephemeral=True,
+            )
+
+        await start_ocr_input(interaction, on_confirm, on_manual)
 
     @discord.ui.button(label="AP", style=discord.ButtonStyle.success)
     async def ap_btn(self, interaction: discord.Interaction, button: discord.ui.Button):

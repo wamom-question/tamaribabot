@@ -13,6 +13,8 @@ from cogs.competition.rating import (
     update_points_ranking_board,
 )
 from database.guild_scope import claim_legacy_data, ensure_guild_schema, guild_id_of
+from database.ocr_client import ocr_enabled
+from database.ocr_ui import start_ocr_input
 from database.game_sessions import (
     delete_state,
     fetch_panel_message,
@@ -848,6 +850,29 @@ class SurvivorCategorySelectView(discord.ui.View):
         self.song_level = song_level
         self.song_diff = song_diff
         self.total_stage_num = total_stage_num
+        if ocr_enabled():
+            ocr_btn = discord.ui.Button(label="📷 画像から入力", style=discord.ButtonStyle.primary, row=1)
+            ocr_btn.callback = self.ocr_btn
+            self.add_item(ocr_btn)
+
+    async def ocr_btn(self, interaction: discord.Interaction):
+        async def on_confirm(inter: discord.Interaction, counts):
+            await apply_survivor_result(
+                inter, self.game, self.song, self.song_level, self.song_diff,
+                self.total_stage_num, counts.good, counts.bad, counts.miss,
+                counts.clear_type == "AP",
+            )
+
+        async def on_manual(inter: discord.Interaction):
+            await inter.response.send_message(
+                "クリア種別を選択してください：",
+                view=SurvivorCategorySelectView(
+                    self.game, self.song, self.song_level, self.song_diff, self.total_stage_num
+                ),
+                ephemeral=True,
+            )
+
+        await start_ocr_input(interaction, on_confirm, on_manual)
 
     @discord.ui.button(label="AP", style=discord.ButtonStyle.success)
     async def ap_btn(self, interaction: discord.Interaction, button: discord.ui.Button):

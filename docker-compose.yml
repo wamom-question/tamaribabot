@@ -5,5 +5,22 @@ services:
     restart: unless-stopped
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN:?DISCORD_TOKEN is required}
+      SONGS_AUTO_UPDATE: ${SONGS_AUTO_UPDATE:-0}
+      # リザルトOCR: none（既定・手入力のみ）/ api / sekai-calc
+      OCR_PROVIDER: ${OCR_PROVIDER:-none}
+      OCR_API_URL: ${OCR_API_URL:-https://nenelobo-calc.wamom.f5.si}
+      OCR_API_KEY: ${OCR_API_KEY:-}
+      OCR_SEKAI_CALC_URL: ${OCR_SEKAI_CALC_URL:-http://sekai-calc:5000}
     volumes:
       - ./data:/app/data
+
+  # SEKAI-calc（OCR_PROVIDER=sekai-calc のときだけ使う）。
+  # profile付きなので通常起動では立ち上がらない:
+  #   OCR_PROVIDER=sekai-calc docker compose --profile ocr up -d --build
+  sekai-calc:
+    build: https://github.com/wamom-question/SEKAI-calc.git
+    container_name: tamaribabot-sekai-calc
+    restart: unless-stopped
+    profiles: [ocr]
+    environment:
+      PORT: 5000
