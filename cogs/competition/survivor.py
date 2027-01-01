@@ -1,6 +1,7 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+import logging
 import random
 import re
 import os
@@ -11,6 +12,16 @@ from cogs.competition.rating import (
     add_player_points,
     update_points_ranking_board,
 )
+from database.game_sessions import (
+    delete_state,
+    fetch_panel_message,
+    load_states,
+    resolve_channel,
+    save_state,
+)
+
+logger = logging.getLogger(__name__)
+SURVIVOR_MODE = "survivor"
 
 DB_PATH = "data/community.db"
 AUTO_CLEANUP_SECONDS = 600
@@ -523,13 +534,76 @@ class JoinView(discord.ui.View):
         await interaction.response.send_message("🎮 プレイしたい難易度モードを選択してください：", view=LevelSelectView(), ephemeral=True)
 
 
+class _RestoredUser:
+    """復元時にMemberを解決できなかった場合の最小限のユーザー情報。"""
+
+    def __init__(self, user_id: int, display_name: str):
+        self.id = user_id
+        self.display_name = display_name
+
+
+def survivor_to_state(game: "SurvivorGame") -> dict:
+    return {
+        "user_id": game.user_id,
+        "user_name": game.user_name,
+        "thread_id": game.thread.id if game.thread is not None else None,
+        "mode_key": game.mode_key,
+        "current_stage": game.current_stage,
+        "life": game.life,
+        "used_songs": list(game.used_songs),
+        "played_song_logs": game.played_song_logs,
+        "current_song": game.current_song,
+        "current_song_level": game.current_song_level,
+        "current_song_diff": game.current_song_diff,
+        "stage_message_id": game.stage_message.id if game.stage_message else None,
+    }
+
+
+def survivor_from_state(state: dict, bot, thread, user=None) -> "SurvivorGame":
+    if user is None:
+        user = _RestoredUser(state["user_id"], state.get("user_name") or f"ID:{state['user_id']}")
+    game = SurvivorGame(bot, user, thread, state["mode_key"])
+    game.current_stage = state.get("current_stage", 1)
+    game.life = state.get("life", game.config["initial_life"])
+    game.used_songs = list(state.get("used_songs") or [])
+    game.played_song_logs = state.get("played_song_logs") or []
+    game.current_song = state.get("current_song")
+    game.current_song_level = state.get("current_song_level")
+    game.current_song_diff = state.get("current_song_diff")
+    game.stage_snapshots[game.current_stage] = {
+        "life_before": game.life,
+        "stage_before": game.current_stage,
+        "used_songs_before": list(game.used_songs),
+    }
+    return game
+
+
+def persist_survivor(game: "SurvivorGame") -> None:
+    if game.thread is None or game.is_finished:
+        return
+    save_state(SURVIVOR_MODE, game.thread.id, survivor_to_state(game))
+
+
+def delete_survivor_state(game: "SurvivorGame") -> None:
+    if game.thread is None:
+        return
+    delete_state(SURVIVOR_MODE, game.thread.id)
+    delete_session(game.thread.id)
+
+
 class SurvivorGame:
-    def __init__(self, bot: commands.Bot, user: discord.Member, thread: discord.Thread, mode_key: str):
+    def __init__(self, bot: commands.Bot, user, thread: discord.Thread, mode_key: str):
         self.bot = bot
         self.user = user
+        self.user_id = user.id if user is not None else None
+        self.user_name = user.display_name if user is not None else "不明"
         self.thread = thread
         self.mode_key = mode_key
         self.is_finished = False
+        self.current_song = None
+        self.current_song_level = None
+        self.current_song_diff = None
+        self.stage_message = None
 
         if mode_key.startswith("endurance_"):
             parts = mode_key.split("_")
@@ -635,9 +709,18 @@ class SurvivorGame:
 
         lvl, diff, _ = self.get_song_level_and_diff()
         song = self.fetch_random_song(lvl, diff)
-        stage_title = f"耐久 {stage_num}曲目" if self.config["is_endurance"] else f"ステージ {stage_num}"
+        self.current_song = song
+        self.current_song_level = lvl
+        self.current_song_diff = diff
+        self.stage_message = await self.thread.send(
+            embed=self.build_stage_embed(song, stage_num),
+            view=StageActionView(self, song, lvl, diff, stage_num),
+        )
+        persist_survivor(self)
 
-        embed = discord.Embed(
+    def build_stage_embed(self, song: dict, stage_num: int) -> discord.Embed:
+        stage_title = f"耐久 {stage_num}曲目" if self.config["is_endurance"] else f"ステージ {stage_num}"
+        return discord.Embed(
             title=f"🎮 たまり場サバイバー - {self.config['name']}",
             description=(
                 f"**{stage_title}**\n\n"
@@ -647,7 +730,6 @@ class SurvivorGame:
             ),
             color=discord.Color.blue()
         )
-        await self.thread.send(embed=embed, view=StageActionView(self, song, lvl, diff, stage_num))
 
 
 class SurvivorConfirmResultView(discord.ui.View):
@@ -799,7 +881,7 @@ async def apply_survivor_result(
 
     if game.life <= 0:
         game.is_finished = True
-        delete_session(game.thread.id)
+        delete_survivor_state(game)
         endured_songs = max(0, total_stage_num - 1) if game.config["is_endurance"] else 0
 
         if game.config["is_endurance"]:
@@ -821,7 +903,7 @@ async def apply_survivor_result(
 
     if not game.config["is_endurance"] and game.current_stage >= 7:
         game.is_finished = True
-        delete_session(game.thread.id)
+        delete_survivor_state(game)
         save_clear_record(game.user.id, game.user.display_name, game.mode_key, game.life)
         await update_ranking_board(game.bot)
         await game.thread.send(
@@ -894,7 +976,7 @@ class StageActionView(discord.ui.View):
         for item in self.children:
             item.disabled = True
 
-    @discord.ui.button(label="📝 リザルトを入力する", style=discord.ButtonStyle.primary, emoji="✍️")
+    @discord.ui.button(label="📝 リザルトを入力する", style=discord.ButtonStyle.primary, emoji="✍️", custom_id="survivor_stage_input_btn")
     async def input_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.game.user.id:
             await interaction.response.send_message("⚠️ 挑戦中のプレイヤー本人のみ操作できます。", ephemeral=True)
@@ -905,7 +987,7 @@ class StageActionView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="🔄 リトライ", style=discord.ButtonStyle.secondary)
+    @discord.ui.button(label="🔄 リトライ", style=discord.ButtonStyle.secondary, custom_id="survivor_stage_retry_btn")
     async def retry_same_mode_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.game.user.id:
             await interaction.response.send_message("⚠️ 挑戦中のプレイヤー本人のみ操作できます。", ephemeral=True)
@@ -916,12 +998,12 @@ class StageActionView(discord.ui.View):
         self.game.is_finished = True
         self._disable_all()
         await interaction.response.edit_message(view=self)
-        delete_session(self.game.thread.id)
+        delete_survivor_state(self.game)
         cancel_thread_auto_close(self.game.thread.id)
         new_game = SurvivorGame(self.game.bot, interaction.user, self.game.thread, self.game.mode_key)
         await new_game.start_game(interaction)
 
-    @discord.ui.button(label="🏳️ リタイア", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="🏳️ リタイア", style=discord.ButtonStyle.danger, custom_id="survivor_stage_retire_btn")
     async def retire_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.game.user.id:
             await interaction.response.send_message("⚠️ 挑戦中のプレイヤー本人のみ操作できます。", ephemeral=True)
@@ -932,7 +1014,7 @@ class StageActionView(discord.ui.View):
         self.game.is_finished = True
         self._disable_all()
         await interaction.response.edit_message(view=self)
-        delete_session(self.game.thread.id)
+        delete_survivor_state(self.game)
         await self.game.thread.send(
             f"🏳️ **リタイアしました。**\n<@{self.game.user.id}> さんは **{self.game.config['name']}** を途中で終了しました。",
             view=RetryView(self.game.mode_key),
@@ -943,12 +1025,17 @@ class StageActionView(discord.ui.View):
 class SurvivorCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self._restored = False
 
     @commands.Cog.listener()
     async def on_ready(self):
         self.bot.add_view(JoinView())
         self.bot.add_view(LevelSelectView())
         self.bot.add_view(RetryView())
+        if self._restored:
+            return
+        self._restored = True
+        await restore_survivors(self.bot)
 
     @app_commands.command(name="サバイバー結果チャンネル設定", description="サバイバー / みんなでタマリバーの結果送信チャンネルを登録します")
     @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
@@ -987,6 +1074,54 @@ class SurvivorCog(commands.Cog):
         cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('ranking_message_id', ?)", (str(msg.id),))
         conn.commit()
         conn.close()
+
+
+async def restore_survivors(bot: commands.Bot):
+    """保存済みサバイバー個人セッションを復元し、ステージパネルを再登録する。"""
+    for session_key, state in load_states(SURVIVOR_MODE):
+        try:
+            thread = await resolve_channel(bot, state.get("thread_id") or session_key)
+            if thread is None:
+                logger.warning("サバイバーの復元を破棄しました（スレッドが見つかりません）: thread_id=%s", session_key)
+                delete_state(SURVIVOR_MODE, session_key)
+                continue
+            if not state.get("current_song"):
+                logger.warning("サバイバーの復元を破棄しました（課題曲がありません）: thread_id=%s", session_key)
+                delete_state(SURVIVOR_MODE, session_key)
+                continue
+            user = None
+            guild = getattr(thread, "guild", None)
+            if guild is not None and state.get("user_id"):
+                user = guild.get_member(state["user_id"])
+            game = survivor_from_state(state, bot, thread, user)
+            cancel_thread_auto_close(thread.id)
+            note = "♻️ Bot再起動のためたまり場サバイバーを復元しました。古いパネルが反応しない場合はこちらを使ってください。"
+            view = StageActionView(
+                game,
+                game.current_song,
+                game.current_song_level,
+                game.current_song_diff,
+                game.current_stage,
+            )
+            message = await fetch_panel_message(thread, state.get("stage_message_id"))
+            if message is not None:
+                game.stage_message = message
+                bot.add_view(view, message_id=message.id)
+                try:
+                    await message.edit(embed=game.build_stage_embed(game.current_song, game.current_stage))
+                except Exception:
+                    pass
+                await thread.send(note)
+            else:
+                await thread.send(note)
+                game.stage_message = await thread.send(
+                    embed=game.build_stage_embed(game.current_song, game.current_stage),
+                    view=view,
+                )
+            persist_survivor(game)
+            logger.info("サバイバーを復元しました: thread_id=%s", thread.id)
+        except Exception:
+            logger.exception("サバイバーの復元に失敗しました: thread_id=%s", session_key)
 
 
 async def setup(bot):

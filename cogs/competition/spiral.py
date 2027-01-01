@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import random
 import sqlite3
 from dataclasses import dataclass, field
@@ -8,6 +9,17 @@ from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH
 from database.config_store import get_config_value, set_config_value
+from database.game_sessions import (
+    delete_state,
+    fetch_panel_message,
+    int_key_dict,
+    load_states,
+    resolve_channel,
+    save_state,
+)
+
+logger = logging.getLogger(__name__)
+SPIRAL_MODE = "spiral"
 from cogs.competition.rating import add_player_points, update_points_ranking_board
 
 # 溜場螺旋の総曲数（6曲で終了）
@@ -89,6 +101,7 @@ class SpiralSession:
     round_inputs: dict[int, str] = field(default_factory=dict)
     played_history: list[dict] = field(default_factory=list)
     result_panel_message: discord.Message | None = None
+    lobby_message: discord.Message | None = None
     started: bool = False
     finished: bool = False
     close_task: asyncio.Task | None = field(default=None, repr=False)
@@ -118,6 +131,73 @@ class SpiralSessionManager:
 
 
 manager = SpiralSessionManager()
+
+
+def spiral_to_state(session: SpiralSession) -> dict:
+    return {
+        "host_id": session.host_id,
+        "thread_id": session.thread.id if session.thread is not None else None,
+        "participants": list(session.participants),
+        "players": {
+            uid: {
+                "display_name": st.display_name,
+                "score": st.score,
+                "best_clear": st.best_clear,
+                "best_level": st.best_level,
+            }
+            for uid, st in session.players.items()
+        },
+        "difficulty_rate": session.difficulty_rate,
+        "pick_order": list(session.pick_order),
+        "turn_index": session.turn_index,
+        "round_num": session.round_num,
+        "current_song": session.current_song,
+        "round_inputs": dict(session.round_inputs),
+        "played_history": session.played_history,
+        "started": session.started,
+        "finished": session.finished,
+        "lobby_message_id": session.lobby_message.id if session.lobby_message else None,
+        "result_panel_message_id": (
+            session.result_panel_message.id if session.result_panel_message else None
+        ),
+    }
+
+
+def spiral_from_state(state: dict, thread) -> SpiralSession:
+    session = SpiralSession(host_id=state["host_id"], thread=thread)
+    session.participants = list(state.get("participants") or [])
+    session.players = {
+        int(uid): SpiralPlayerState(
+            user_id=int(uid),
+            display_name=data.get("display_name", f"ID:{uid}"),
+            score=data.get("score", 0),
+            best_clear=data.get("best_clear", "なし"),
+            best_level=data.get("best_level", 0),
+        )
+        for uid, data in (state.get("players") or {}).items()
+    }
+    session.difficulty_rate = state.get("difficulty_rate", 30.0)
+    session.pick_order = list(state.get("pick_order") or [])
+    session.turn_index = state.get("turn_index", 0)
+    session.round_num = state.get("round_num", 0)
+    session.current_song = state.get("current_song")
+    session.round_inputs = int_key_dict(state.get("round_inputs"))
+    session.played_history = state.get("played_history") or []
+    session.started = bool(state.get("started"))
+    session.finished = bool(state.get("finished"))
+    return session
+
+
+def persist_spiral(session: SpiralSession) -> None:
+    if session.thread is None:
+        return
+    save_state(SPIRAL_MODE, session.thread.id, spiral_to_state(session))
+
+
+def delete_spiral_state(session: SpiralSession) -> None:
+    if session.thread is None:
+        return
+    delete_state(SPIRAL_MODE, session.thread.id)
 
 
 async def fetch_songs_for_level(base_level: int, count: int = 3) -> list[dict]:
@@ -254,6 +334,7 @@ class SpiralCandidateSelectView(discord.ui.View):
             embed=build_spiral_result_panel_embed(self.session),
             view=SpiralResultActionView(self.session),
         )
+        persist_spiral(self.session)
 
 
 class SpiralConfirmClearTypeView(discord.ui.View):
@@ -320,6 +401,7 @@ async def record_spiral_result(
         return
 
     session.round_inputs[user_id] = clear_type
+    persist_spiral(session)
     await interaction.response.send_message(f"✅ **{clear_type}** でリザルトを記録しました！", ephemeral=True)
 
     if session.result_panel_message:
@@ -363,6 +445,13 @@ async def finalize_spiral_round(session: SpiralSession):
         "level": song["level"],
         "rate_delta": rate_delta,
     })
+    if session.round_num >= MAX_SPIRAL_ROUNDS:
+        # ポイント付与前に終了状態を保存し、復元時の再付与を防ぐ
+        session.finished = True
+    else:
+        # 次の選曲担当を保存前に進めておき、復元時に同じ担当へ戻らないようにする
+        session.turn_index = (session.turn_index + 1) % len(session.pick_order)
+    persist_spiral(session)
 
     if session.result_panel_message:
         try:
@@ -378,12 +467,10 @@ async def finalize_spiral_round(session: SpiralSession):
     )
 
     if session.round_num >= MAX_SPIRAL_ROUNDS:
-        session.finished = True
         await session.thread.send(f"🏁 全{MAX_SPIRAL_ROUNDS}曲が終了しました！最終結果を集計します。")
         await publish_spiral_result(session.thread._state._get_client(), session)
         return
 
-    session.turn_index = (session.turn_index + 1) % len(session.pick_order)
     await send_next_spiral_turn(session)
 
 
@@ -410,7 +497,7 @@ class SpiralResultActionView(discord.ui.View):
         super().__init__(timeout=None)
         self.session = session
 
-    @discord.ui.button(label="📝 リザルト入力", style=discord.ButtonStyle.primary, emoji="✍️")
+    @discord.ui.button(label="📝 リザルト入力", style=discord.ButtonStyle.primary, emoji="✍️", custom_id="spiral_result_input_btn")
     async def input_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id not in self.session.participants:
             await interaction.response.send_message("⚠️ 参加者ではありません。", ephemeral=True)
@@ -424,7 +511,7 @@ class SpiralResultActionView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="🏁 螺旋を終了して結果発表", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="🏁 螺旋を終了して結果発表", style=discord.ButtonStyle.danger, custom_id="spiral_finish_btn")
     async def finish_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id not in self.session.participants:
             await interaction.response.send_message("⚠️ 参加者ではありません。", ephemeral=True)
@@ -434,6 +521,7 @@ class SpiralResultActionView(discord.ui.View):
             return
 
         self.session.finished = True
+        persist_spiral(self.session)
         for item in self.children:
             item.disabled = True
         try:
@@ -490,6 +578,7 @@ async def publish_spiral_result(bot: commands.Bot, session: SpiralSession):
     # 終了したセッションを残し続けない（スレッドクローズはsession参照で動く）
     if manager.sessions.get(session.thread.id) is session:
         del manager.sessions[session.thread.id]
+    delete_spiral_state(session)
 
 
 class SpiralLobbyControlView(discord.ui.View):
@@ -497,7 +586,7 @@ class SpiralLobbyControlView(discord.ui.View):
         super().__init__(timeout=None)
         self.session = session
 
-    @discord.ui.button(label="🚀 開始する", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="🚀 開始する", style=discord.ButtonStyle.success, custom_id="spiral_lobby_start_btn")
     async def start_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.session.host_id:
             await interaction.response.send_message("⚠️ 作成者本人のみが開始できます。", ephemeral=True)
@@ -537,6 +626,7 @@ class SpiralLobbyControlView(discord.ui.View):
             item.disabled = True
         await interaction.response.edit_message(view=self)
 
+        persist_spiral(self.session)
         order_text = " → ".join(f"<@{uid}>" for uid in self.session.pick_order)
         await self.session.thread.send(
             f"🎉 **溜場螺旋スタート！（全{MAX_SPIRAL_ROUNDS}曲 / MASTER限定）**\n"
@@ -571,21 +661,27 @@ class SpiralJoinPanelView(discord.ui.View):
         manager.sessions[thread.id] = session
 
         await interaction.response.send_message(f"✅ プライベートスレッドを作成しました！ 👉 {thread.mention}", ephemeral=True)
-        await thread.send(
+        session.lobby_message = await thread.send(
             f"🌀 **溜場螺旋ロビー（全{MAX_SPIRAL_ROUNDS}曲）**\n"
             f"作成者: <@{interaction.user.id}>\n"
             "一緒に遊ぶメンバー（合計2〜5人）をこのスレッド内でメンションしてから、**「開始する」** ボタンを押してください！",
             view=SpiralLobbyControlView(session),
         )
+        persist_spiral(session)
 
 
 class SpiralCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
+        self._restored = False
 
     @commands.Cog.listener()
     async def on_ready(self):
         self.bot.add_view(SpiralJoinPanelView())
+        if self._restored:
+            return
+        self._restored = True
+        await restore_spirals(self.bot)
 
     @app_commands.command(name="溜場螺旋パネル設置", description="溜場螺旋の参加パネルを設置します")
     @app_commands.default_permissions(administrator=True)
@@ -609,6 +705,67 @@ class SpiralCog(commands.Cog):
             f"✅ 溜場螺旋の結果送信チャンネルを {target.mention} に登録しました。",
             ephemeral=True,
         )
+
+
+async def restore_spirals(bot: commands.Bot):
+    """保存済み螺旋セッションを復元し、現在フェーズのパネルを再登録する。"""
+    for session_key, state in load_states(SPIRAL_MODE):
+        try:
+            if state.get("finished"):
+                delete_state(SPIRAL_MODE, session_key)
+                continue
+            thread = await resolve_channel(bot, state.get("thread_id") or session_key)
+            if thread is None:
+                logger.warning("螺旋の復元を破棄しました（スレッドが見つかりません）: thread_id=%s", session_key)
+                delete_state(SPIRAL_MODE, session_key)
+                continue
+            session = spiral_from_state(state, thread)
+            manager.sessions[thread.id] = session
+            note = "♻️ Bot再起動のため溜場螺旋を復元しました。古いパネルが反応しない場合はこちらを使ってください。"
+
+            if not session.started:
+                message = await fetch_panel_message(thread, state.get("lobby_message_id"))
+                if message is not None:
+                    session.lobby_message = message
+                    bot.add_view(SpiralLobbyControlView(session), message_id=message.id)
+                    await thread.send(note)
+                else:
+                    session.lobby_message = await thread.send(
+                        f"{note}\n🌀 **溜場螺旋ロビー（全{MAX_SPIRAL_ROUNDS}曲）**\n"
+                        f"作成者: <@{session.host_id}>\n"
+                        "一緒に遊ぶメンバー（合計2〜5人）をこのスレッド内でメンションしてから、**「開始する」** ボタンを押してください！",
+                        view=SpiralLobbyControlView(session),
+                    )
+            elif session.current_song and len(session.played_history) < session.round_num:
+                # リザルト入力フェーズ
+                message = await fetch_panel_message(thread, state.get("result_panel_message_id"))
+                if message is not None:
+                    session.result_panel_message = message
+                    bot.add_view(SpiralResultActionView(session), message_id=message.id)
+                    try:
+                        await message.edit(embed=build_spiral_result_panel_embed(session))
+                    except Exception:
+                        pass
+                    await thread.send(note)
+                else:
+                    await thread.send(note)
+                    session.result_panel_message = await thread.send(
+                        embed=build_spiral_result_panel_embed(session),
+                        view=SpiralResultActionView(session),
+                    )
+                if session.participants and all(
+                    uid in session.round_inputs for uid in session.participants
+                ):
+                    await finalize_spiral_round(session)
+                    continue
+            else:
+                # 選曲フェーズ（候補は出し直す）
+                await thread.send(note)
+                await send_next_spiral_turn(session)
+            persist_spiral(session)
+            logger.info("螺旋を復元しました: thread_id=%s", thread.id)
+        except Exception:
+            logger.exception("螺旋の復元に失敗しました: thread_id=%s", session_key)
 
 
 async def setup(bot: commands.Bot):

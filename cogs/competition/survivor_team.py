@@ -1,6 +1,7 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+import logging
 import random
 import re
 import os
@@ -12,6 +13,17 @@ from cogs.competition.rating import (
     update_points_ranking_board,
 )
 from database.config_store import get_config_value, set_config_value
+from database.game_sessions import (
+    delete_state,
+    fetch_panel_message,
+    int_key_dict,
+    load_states,
+    resolve_channel,
+    save_state,
+)
+
+logger = logging.getLogger(__name__)
+TEAM_SURVIVOR_MODE = "survivor_team"
 
 DB_PATH = "data/community.db"
 
@@ -77,6 +89,7 @@ class TeamSurvivorConfigModal(discord.ui.Modal, title="みんなでタマリバ�
             "threshold_2": t2,
             "threshold_3": t3,
         }
+        persist_team_survivor(self.game_session)
         await interaction.response.send_message("🎮 プレイするモードを選択してください：", view=ModeSelectView(self.game_session), ephemeral=True)
 
 
@@ -88,12 +101,14 @@ class ModeSelectView(discord.ui.View):
     @discord.ui.button(label="👤 個人モード", style=discord.ButtonStyle.primary)
     async def solo_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.game_session.config = {**self.game_session.temp_config, "mode_type": "solo"}
+        persist_team_survivor(self.game_session)
         await interaction.response.edit_message(content="⚙️ 個人モードでゲームを開始します...", view=None)
         await self.game_session.start_game()
 
     @discord.ui.button(label="🤝 協力モード (ライフ共有)", style=discord.ButtonStyle.success)
     async def coop_mode(self, interaction: discord.Interaction, button: discord.ui.Button):
         self.game_session.config = {**self.game_session.temp_config, "mode_type": "coop"}
+        persist_team_survivor(self.game_session)
         await interaction.response.edit_message(content="⚙️ 協力モード（ライフ共有）でゲームを開始します...", view=None)
         await self.game_session.start_game()
 
@@ -199,6 +214,7 @@ async def apply_team_result(
         game_session.input_results[target_user_id] = round_inputs[target_user_id]
         game_session.input_status[target_user_id] = "入力済み"
 
+    persist_team_survivor(game_session)
     await interaction.response.send_message(
         f"✅ **<@{target_user_id}> のリザルトを確定しました！** (Gd:{good} / B:{bad} / M:{miss})",
         ephemeral=True,
@@ -232,11 +248,77 @@ class ProxySelectView(discord.ui.View):
         )
 
 
+def team_survivor_to_state(session: "TeamSurvivorGameSession") -> dict:
+    return {
+        "host_id": session.host_id,
+        "host_name": session.host_name,
+        "thread_id": session.thread.id if session.thread is not None else None,
+        "participants": session.participants,
+        "config": session.config,
+        "temp_config": session.temp_config,
+        "current_level": session.current_level,
+        "current_song_index_in_level": session.current_song_index_in_level,
+        "current_songs_for_this_level": session.current_songs_for_this_level,
+        "total_rounds_played": session.total_rounds_played,
+        "input_results": session.input_results,
+        "input_status": session.input_status,
+        "round_inputs_history": session.round_inputs_history,
+        "played_song_logs": session.played_song_logs,
+        "used_songs": list(session.used_songs),
+        "shared_life": session.shared_life,
+        "max_shared_life": session.max_shared_life,
+        "finished": session.finished,
+        "setup_message_id": session.setup_message.id if session.setup_message else None,
+        "panel_message_id": session.panel_message.id if session.panel_message else None,
+    }
+
+
+def team_survivor_from_state(state: dict, bot, thread, host=None) -> "TeamSurvivorGameSession":
+    session = TeamSurvivorGameSession(bot, host, thread)
+    session.host_id = state.get("host_id")
+    session.host_name = state.get("host_name") or session.host_name
+    session.participants = int_key_dict(state.get("participants"))
+    session.config = state.get("config") or {}
+    session.temp_config = state.get("temp_config") or {}
+    session.current_level = state.get("current_level", 25)
+    session.current_song_index_in_level = state.get("current_song_index_in_level", 1)
+    session.current_songs_for_this_level = state.get("current_songs_for_this_level") or []
+    session.total_rounds_played = state.get("total_rounds_played", 0)
+    session.input_results = int_key_dict(state.get("input_results"))
+    session.input_status = int_key_dict(state.get("input_status"))
+    session.round_inputs_history = {
+        int(r): int_key_dict(inputs)
+        for r, inputs in (state.get("round_inputs_history") or {}).items()
+    }
+    session.played_song_logs = state.get("played_song_logs") or []
+    session.used_songs = list(state.get("used_songs") or [])
+    session.shared_life = state.get("shared_life", 0)
+    session.max_shared_life = state.get("max_shared_life", 0)
+    session.finished = bool(state.get("finished"))
+    return session
+
+
+def persist_team_survivor(session: "TeamSurvivorGameSession") -> None:
+    if session.thread is None:
+        return
+    save_state(TEAM_SURVIVOR_MODE, session.thread.id, team_survivor_to_state(session))
+
+
+def delete_team_survivor_state(session: "TeamSurvivorGameSession") -> None:
+    if session.thread is None:
+        return
+    delete_state(TEAM_SURVIVOR_MODE, session.thread.id)
+
+
 class TeamSurvivorGameSession:
-    def __init__(self, bot: commands.Bot, host: discord.Member, thread: discord.Thread):
+    def __init__(self, bot: commands.Bot, host, thread: discord.Thread):
         self.bot = bot
         self.host = host
+        self.host_id = host.id if host is not None else None
+        self.host_name = host.display_name if host is not None else "不明"
         self.thread = thread
+        self.setup_message = None
+        self.finished = False
         self.participants = {}
         self.config = {}
         self.temp_config = {}
@@ -389,6 +471,7 @@ class TeamSurvivorGameSession:
         self.is_processing_round = False
 
         self.panel_message = await self.thread.send(embed=self.build_panel_embed(), view=TeamGameActionView(self))
+        persist_team_survivor(self)
 
     async def update_panel_message(self):
         if self.panel_message:
@@ -528,6 +611,8 @@ class TeamSurvivorGameSession:
         await self.prepare_next_songs_and_play()
 
     async def end_solo_game(self, winner_ids: list):
+        self.finished = True
+        persist_team_survivor(self)
         winner_mentions = ", ".join(f"<@{uid}>" for uid in winner_ids) if winner_ids else "なし"
         ranking_lines = self.build_ranking_lines(winner_ids)
 
@@ -549,9 +634,12 @@ class TeamSurvivorGameSession:
         await self.thread.send(embed=embed)
         await self.send_public_result("個人モード", winner_mentions, ranking_lines)
         team_survivor_games.pop(self.thread.id, None)
+        delete_team_survivor_state(self)
         self.schedule_close()
 
     async def end_coop_game(self, cleared: bool, record_label: str):
+        self.finished = True
+        persist_team_survivor(self)
         gain = calc_team_survivor_rating_gain("coop", self.current_level)
         for uid, d in self.participants.items():
             add_player_points(uid, d["name"], gain)
@@ -565,6 +653,7 @@ class TeamSurvivorGameSession:
         await self.thread.send(embed=embed)
         await self.send_public_result("協力モード (共有)", "全メンバー", [f"到達地点: {record_label}"])
         team_survivor_games.pop(self.thread.id, None)
+        delete_team_survivor_state(self)
         self.schedule_close()
 
     def build_ranking_lines(self, winner_ids: list) -> list:
@@ -615,7 +704,7 @@ class TeamSurvivorGameSession:
         embed.add_field(name="👑 勝者 / 参加メンバー", value=winner_text, inline=False)
         embed.add_field(name="📊 記録・順位", value="\n".join(ranking_lines), inline=False)
         embed.add_field(name="🎵 プレイ楽曲と失点数", value=songs_text, inline=False)
-        embed.set_footer(text=f"ホスト: {self.host.display_name} / 参加人数: {len(self.participants)}人")
+        embed.set_footer(text=f"ホスト: {self.host_name} / 参加人数: {len(self.participants)}人")
         await target_channel.send(embed=embed)
 
 
@@ -624,7 +713,7 @@ class TeamGameActionView(discord.ui.View):
         super().__init__(timeout=None)
         self.game_session = game_session
 
-    @discord.ui.button(label="📝 リザルトを入力する", style=discord.ButtonStyle.primary, emoji="✍️")
+    @discord.ui.button(label="📝 リザルトを入力する", style=discord.ButtonStyle.primary, emoji="✍️", custom_id="team_survivor_input_btn")
     async def input_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         uid = interaction.user.id
         if uid not in self.game_session.participants:
@@ -642,7 +731,7 @@ class TeamGameActionView(discord.ui.View):
             ephemeral=True,
         )
 
-    @discord.ui.button(label="🔄 代わりに別の人のリザルトを入力する", style=discord.ButtonStyle.secondary, emoji="👥")
+    @discord.ui.button(label="🔄 代わりに別の人のリザルトを入力する", style=discord.ButtonStyle.secondary, emoji="👥", custom_id="team_survivor_proxy_btn")
     async def proxy_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         view = ProxySelectView(self.game_session)
         if not view.children:
@@ -650,7 +739,7 @@ class TeamGameActionView(discord.ui.View):
             return
         await interaction.response.send_message("代わりに入力するメンバーを選択してください：", view=view, ephemeral=True)
 
-    @discord.ui.button(label="🏳️ リタイア", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="🏳️ リタイア", style=discord.ButtonStyle.danger, custom_id="team_survivor_retire_btn")
     async def retire_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         uid = interaction.user.id
         if uid not in self.game_session.participants:
@@ -667,6 +756,7 @@ class TeamGameActionView(discord.ui.View):
         p_data["eliminated_level"] = parse_base_level(self.game_session.current_level)
         self.game_session.input_status.pop(uid, None)
 
+        persist_team_survivor(self.game_session)
         await interaction.response.send_message("🏳️ リタイアを記録しました。", ephemeral=True)
         await self.game_session.thread.send(f"🏳️ <@{uid}> さんがリタイアしました。")
         await self.game_session.update_panel_message()
@@ -696,21 +786,27 @@ class TeamSurvivorJoinPanelView(discord.ui.View):
         team_survivor_games[thread.id] = session
 
         await interaction.response.send_message(f"✅ プライベートスレッドを作成しました！ 👉 {thread.mention}", ephemeral=True)
-        await thread.send(
+        session.setup_message = await thread.send(
             f"⚔️ **みんなでタマリバーへようこそ！**\n\nホスト: {interaction.user.mention}\n\n"
             "参加されるメンバー全員をこのスレッド内でメンションして呼び出してください！\n"
             "全員のメンションが終わったら、ホストの方が下にある**「参加者確定＆環境設定へ進む」**ボタンを押してください。",
             view=TeamSetupStartView(session, interaction.user.id),
         )
+        persist_team_survivor(session)
 
 
 class SurvivorTeamCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self._restored = False
 
     @commands.Cog.listener()
     async def on_ready(self):
         self.bot.add_view(TeamSurvivorJoinPanelView(self.bot))
+        if self._restored:
+            return
+        self._restored = True
+        await restore_team_survivors(self.bot)
 
     @app_commands.command(name="みんなでタマリバー設置", description="みんなでタマリバーの開始パネルを設置します")
     @app_commands.default_permissions(administrator=True)
@@ -730,7 +826,7 @@ class TeamSetupStartView(discord.ui.View):
         self.session = session
         self.host_id = host_id
 
-    @discord.ui.button(label="参加者確定＆環境設定へ進む", style=discord.ButtonStyle.success, emoji="🚀")
+    @discord.ui.button(label="参加者確定＆環境設定へ進む", style=discord.ButtonStyle.success, emoji="🚀", custom_id="team_survivor_confirm_btn")
     async def confirm_participants(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.host_id:
             await interaction.response.send_message("⚠️ 主催者しか操作できません。", ephemeral=True)
@@ -754,7 +850,68 @@ class TeamSetupStartView(discord.ui.View):
             return
 
         self.session.participants = participants_dict
+        persist_team_survivor(self.session)
         await interaction.response.send_modal(TeamSurvivorConfigModal(self.session))
+
+
+async def restore_team_survivors(bot: commands.Bot):
+    """保存済みみんなでタマリバーを復元し、現在フェーズのパネルを再登録する。"""
+    for session_key, state in load_states(TEAM_SURVIVOR_MODE):
+        try:
+            if state.get("finished"):
+                delete_state(TEAM_SURVIVOR_MODE, session_key)
+                continue
+            thread = await resolve_channel(bot, state.get("thread_id") or session_key)
+            if thread is None:
+                logger.warning("みんなでタマリバーの復元を破棄しました（スレッドが見つかりません）: thread_id=%s", session_key)
+                delete_state(TEAM_SURVIVOR_MODE, session_key)
+                continue
+            host = None
+            guild = getattr(thread, "guild", None)
+            if guild is not None and state.get("host_id"):
+                host = guild.get_member(state["host_id"])
+            session = team_survivor_from_state(state, bot, thread, host)
+            team_survivor_games[thread.id] = session
+            note = "♻️ Bot再起動のためみんなでタマリバーを復元しました。古いパネルが反応しない場合はこちらを使ってください。"
+
+            if not session.config or not session.current_songs_for_this_level:
+                message = await fetch_panel_message(thread, state.get("setup_message_id"))
+                if message is not None:
+                    session.setup_message = message
+                    bot.add_view(
+                        TeamSetupStartView(session, session.host_id), message_id=message.id
+                    )
+                    await thread.send(note)
+                else:
+                    session.setup_message = await thread.send(
+                        f"{note}\n⚔️ **みんなでタマリバーへようこそ！**\n\nホスト: <@{session.host_id}>\n\n"
+                        "参加されるメンバー全員をこのスレッド内でメンションして呼び出してください！\n"
+                        "全員のメンションが終わったら、ホストの方が下にある**「参加者確定＆環境設定へ進む」**ボタンを押してください。",
+                        view=TeamSetupStartView(session, session.host_id),
+                    )
+            else:
+                message = await fetch_panel_message(thread, state.get("panel_message_id"))
+                if message is not None:
+                    session.panel_message = message
+                    bot.add_view(TeamGameActionView(session), message_id=message.id)
+                    try:
+                        await message.edit(embed=session.build_panel_embed())
+                    except Exception:
+                        pass
+                    await thread.send(note)
+                else:
+                    await thread.send(note)
+                    session.panel_message = await thread.send(
+                        embed=session.build_panel_embed(), view=TeamGameActionView(session)
+                    )
+                persist_team_survivor(session)
+                # 全員入力済みのまま落ちていた場合は集計から再開する
+                await session.check_all_inputs_finished()
+                continue
+            persist_team_survivor(session)
+            logger.info("みんなでタマリバーを復元しました: thread_id=%s", thread.id)
+        except Exception:
+            logger.exception("みんなでタマリバーの復元に失敗しました: thread_id=%s", session_key)
 
 
 async def setup(bot):
