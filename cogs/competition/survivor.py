@@ -1,4 +1,5 @@
 import discord
+from discord import app_commands
 from discord.ext import commands
 import random
 import re
@@ -949,35 +950,43 @@ class SurvivorCog(commands.Cog):
         self.bot.add_view(LevelSelectView())
         self.bot.add_view(RetryView())
 
-    @commands.command(name="set_survivor_result_channel")
-    @commands.has_permissions(administrator=True)
-    async def set_survivor_result_channel(self, ctx: commands.Context, channel: discord.TextChannel | discord.Thread | None = None):
-        target = channel or ctx.channel
+    @app_commands.command(name="サバイバー結果チャンネル設定", description="サバイバー / みんなでタマリバーの結果送信チャンネルを登録します")
+    @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def set_survivor_result_channel(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
+        target = チャンネル or interaction.channel
         set_survivor_result_channel_id(target.id)
-        await ctx.send(f"✅ サバイバーの結果送信チャンネルを {target.mention} に登録しました。")
+        await interaction.response.send_message(
+            f"✅ サバイバーの結果送信チャンネルを {target.mention} に登録しました。",
+            ephemeral=True,
+        )
 
-    @commands.command(name="setup_survivor")
-    async def setup_survivor(self, ctx):
+    @app_commands.command(name="サバイバーパネル設置", description="たまり場サバイバーの参加パネルを設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_survivor(self, interaction: discord.Interaction):
         embed = discord.Embed(
             title="🎮 たまり場サバイバーへようこそ！",
             description="下のボタンを押すと、挑戦する難易度モードを選択してサバイバルゲームを開始できます！",
             color=discord.Color.blue()
         )
-        await ctx.send(embed=embed, view=JoinView())
-        await ctx.message.delete()
+        await interaction.response.send_message(embed=embed, view=JoinView())
 
-    @commands.command(name="setup_survivor_ranking")
-    async def setup_survivor_ranking(self, ctx):
+    @app_commands.command(name="サバイバーランキング設置", description="たまり場サバイバー歴代TOP3ランキングボードを設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_survivor_ranking(self, interaction: discord.Interaction):
         init_survivor_db()
         embed = build_ranking_embed()
-        msg = await ctx.send(embed=embed)
+        await interaction.response.send_message(embed=embed)
+        msg = await interaction.original_response()
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('ranking_channel_id', ?)", (str(ctx.channel.id),))
+        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('ranking_channel_id', ?)", (str(interaction.channel_id),))
         cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('ranking_message_id', ?)", (str(msg.id),))
         conn.commit()
         conn.close()
-        await ctx.message.delete()
 
 
 async def setup(bot):

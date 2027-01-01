@@ -1,4 +1,5 @@
 import discord
+from discord import app_commands
 from discord.ext import commands
 import random
 import re
@@ -10,6 +11,7 @@ from cogs.competition.rating import (
     add_player_points,
     update_points_ranking_board,
 )
+from database.config_store import get_config_value, set_config_value
 
 DB_PATH = "data/community.db"
 
@@ -33,40 +35,13 @@ def parse_optional_non_negative_int(raw_val: str | None) -> int:
     return val
 
 
-def _ensure_config_table():
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS survivor_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-
 def set_survivor_result_channel_id(channel_id: int):
-    _ensure_config_table()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('survivor_result_channel_id', ?)",
-        (str(channel_id),),
-    )
-    conn.commit()
-    conn.close()
+    set_config_value("survivor_result_channel_id", str(channel_id))
 
 
 def get_survivor_result_channel_id() -> int | None:
-    _ensure_config_table()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'survivor_result_channel_id'")
-    row = cursor.fetchone()
-    conn.close()
-    return int(row[0]) if row and row[0] else None
+    value = get_config_value("survivor_result_channel_id")
+    return int(value) if value else None
 
 
 class TeamSurvivorConfigModal(discord.ui.Modal, title="みんなでタマリバー - 環境設定"):
@@ -737,16 +712,16 @@ class SurvivorTeamCog(commands.Cog):
     async def on_ready(self):
         self.bot.add_view(TeamSurvivorJoinPanelView(self.bot))
 
-    @commands.command(name="setup_team_survivor")
-    @commands.has_permissions(administrator=True)
-    async def setup_team_survivor(self, ctx: commands.Context):
+    @app_commands.command(name="みんなでタマリバー設置", description="みんなでタマリバーの開始パネルを設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_team_survivor(self, interaction: discord.Interaction):
         embed = discord.Embed(
             title="⚔️ みんなでタマリバー（団体戦・協力戦）",
             description="下のボタンからプライベートスレッドを作成し、参加者をメンションして開始してください！",
             color=discord.Color.green(),
         )
-        await ctx.send(embed=embed, view=TeamSurvivorJoinPanelView(self.bot))
-        await ctx.message.delete()
+        await interaction.response.send_message(embed=embed, view=TeamSurvivorJoinPanelView(self.bot))
 
 
 class TeamSetupStartView(discord.ui.View):

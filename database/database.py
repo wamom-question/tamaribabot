@@ -22,8 +22,9 @@ def parse_level_value(level_raw) -> tuple[int, str]:
 
 
 class Database:
-    def __init__(self, db_path=DB_PATH):
+    def __init__(self, db_path=DB_PATH, csv_path=CSV_PATH):
         self.db_path = Path(db_path)
+        self.csv_path = Path(csv_path)
 
     async def initialize(self):
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -34,7 +35,9 @@ class Database:
             cursor = await db.execute("PRAGMA table_info(songs)")
             cols = {row[1]: (row[2] or "").upper() for row in await cursor.fetchall()}
 
-            if cols and ("level_label" not in cols or "INT" in cols.get("level", "")):
+            # 旧スキーマ（levelがINT型で「29+」のような表記を持てない）の場合だけ作り直す。
+            # 現行スキーマではDROPしない（起動のたびに曲データが消えるため）。
+            if cols and "INT" in cols.get("level", ""):
                 await db.execute("DROP TABLE IF EXISTS songs")
 
             await db.execute("""
@@ -64,21 +67,15 @@ class Database:
         print("データベースの初期化が完了しました！")
 
     async def import_songs_from_csv(self):
-        if not CSV_PATH.exists():
+        if not self.csv_path.exists():
+            # CSVが無くても既存の曲データは消さない
             print("songs.csv が見つからないため、曲データの取り込みをスキップしました。")
             return
 
         async with aiosqlite.connect(self.db_path) as db:
-            cursor = await db.execute("SELECT COUNT(*) FROM songs")
-            count = (await cursor.fetchone())[0]
-
-            if count > 0:
-                print("曲データは既に登録されています。")
-                return
-
             songs = []
 
-            with open(CSV_PATH, mode="r", encoding="utf-8") as f:
+            with open(self.csv_path, mode="r", encoding="utf-8") as f:
                 reader = csv.reader(f)
 
                 for row in reader:
@@ -115,10 +112,15 @@ class Database:
                             max_combo,
                         ))
 
+            # CSVの更新（レベル変更・新曲追加）が再起動で反映されるようupsertする
             await db.executemany("""
-                INSERT OR IGNORE INTO songs
+                INSERT INTO songs
                 (title, difficulty, level, base_level, max_combo)
                 VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(title, difficulty) DO UPDATE SET
+                    level = excluded.level,
+                    base_level = excluded.base_level,
+                    max_combo = excluded.max_combo
             """, songs)
 
             await db.commit()

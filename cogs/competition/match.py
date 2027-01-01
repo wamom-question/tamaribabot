@@ -3,8 +3,10 @@ import random
 import re
 import sqlite3
 import discord
+from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH, search_songs
+from database.config_store import get_config_value, set_config_value
 from cogs.competition.rating import calc_match_points_gains, add_player_points
 
 AUTO_CLOSE_SECONDS = 600
@@ -27,39 +29,13 @@ def parse_optional_non_negative_int(raw_val: str | None) -> int:
     return val
 
 
-def _ensure_config_table():
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS survivor_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-
 def set_match_result_channel_id(channel_id: int):
-    _ensure_config_table()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute(
-        "INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('match_result_channel_id', ?)",
-        (str(channel_id),),
-    )
-    conn.commit()
-    conn.close()
+    set_config_value("match_result_channel_id", str(channel_id))
 
 
 def get_match_result_channel_id() -> int | None:
-    _ensure_config_table()
-    conn = sqlite3.connect(DB_PATH)
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'match_result_channel_id'")
-    row = cursor.fetchone()
-    conn.close()
-    return int(row[0]) if row and row[0] else None
+    value = get_config_value("match_result_channel_id")
+    return int(value) if value else None
 
 
 def collect_unique_match_songs(match: "MatchData") -> list[dict]:
@@ -169,13 +145,17 @@ class MatchCog(commands.Cog):
         self.bot = bot
         self.matches = {}
 
-    @commands.command(name="set_match_result_channel")
-    @commands.has_permissions(administrator=True)
-    async def set_match_result_channel(self, ctx: commands.Context, channel: discord.TextChannel | discord.Thread | None = None):
-        """対抗戦の最終結果送信チャンネルを登録します（例: !set_match_result_channel #結果発表）"""
-        target = channel or ctx.channel
+    @app_commands.command(name="対抗戦結果チャンネル設定", description="対抗戦の最終結果送信チャンネルを登録します")
+    @app_commands.describe(チャンネル="結果を送信するチャンネル（省略時はこのチャンネル）")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def set_match_result_channel(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
+        target = チャンネル or interaction.channel
         set_match_result_channel_id(target.id)
-        await ctx.send(f"✅ 対抗戦の最終結果送信チャンネルを {target.mention} に登録しました。")
+        await interaction.response.send_message(
+            f"✅ 対抗戦の最終結果送信チャンネルを {target.mention} に登録しました。",
+            ephemeral=True,
+        )
 
 
 # ==========================================

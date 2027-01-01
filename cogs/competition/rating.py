@@ -1,8 +1,10 @@
 import sqlite3
 from pathlib import Path
 import discord
+from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH
+from database.config_store import ensure_config_table, get_config_value, set_config_values
 
 SURVIVOR_BASE_VALUES: dict[str, float] = {
     "beginner": 5.0,
@@ -61,14 +63,9 @@ def _ensure_points_table(db_path=DB_PATH):
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    cursor.execute("""
-        CREATE TABLE IF NOT EXISTS survivor_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
-        )
-    """)
     conn.commit()
     conn.close()
+    ensure_config_table(db_path)
 
 
 def ensure_user_points_registered(user_id: int, user_name: str, db_path=DB_PATH) -> float:
@@ -213,20 +210,15 @@ def build_points_ranking_embed(db_path=DB_PATH) -> discord.Embed:
 
 async def update_points_ranking_board(bot: commands.Bot, db_path=DB_PATH):
     _ensure_points_table(db_path)
-    conn = sqlite3.connect(db_path)
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'points_ranking_channel_id'")
-    ch_row = cursor.fetchone()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'points_ranking_message_id'")
-    msg_row = cursor.fetchone()
-    conn.close()
+    channel_id = get_config_value("points_ranking_channel_id", db_path)
+    message_id = get_config_value("points_ranking_message_id", db_path)
 
-    if not ch_row or not msg_row:
+    if not channel_id or not message_id:
         return
 
     try:
-        channel = bot.get_channel(int(ch_row[0])) or await bot.fetch_channel(int(ch_row[0]))
-        message = await channel.fetch_message(int(msg_row[0]))
+        channel = bot.get_channel(int(channel_id)) or await bot.fetch_channel(int(channel_id))
+        message = await channel.fetch_message(int(message_id))
         await message.edit(embed=build_points_ranking_embed(db_path))
     except Exception as e:
         print(f"たまり場ポイントランキングの更新に失敗しました: {e}")
@@ -263,29 +255,28 @@ class RatingCog(commands.Cog):
         self.bot.add_view(PointsCheckPanelView())
         self.bot.add_view(PointsRankingPanelView())
 
-    @commands.command(name="setup_points_check")
-    @commands.has_permissions(administrator=True)
-    async def setup_points_check(self, ctx: commands.Context):
+    @app_commands.command(name="ポイント確認パネル設置", description="たまり場ポイント確認パネルを設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_points_check(self, interaction: discord.Interaction):
         embed = discord.Embed(
             title="✨ たまり場ポイント確認パネル",
             description="下のボタンを押すと、自分の現在のたまり場ポイントを確認できます。",
             color=discord.Color.blue(),
         )
-        await ctx.send(embed=embed, view=PointsCheckPanelView())
-        await ctx.message.delete()
+        await interaction.response.send_message(embed=embed, view=PointsCheckPanelView())
 
-    @commands.command(name="setup_points_ranking")
-    @commands.has_permissions(administrator=True)
-    async def setup_points_ranking(self, ctx: commands.Context):
+    @app_commands.command(name="ポイントランキング設置", description="たまり場ポイントランキング（TOP10）を設置します")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def setup_points_ranking(self, interaction: discord.Interaction):
         _ensure_points_table()
-        msg = await ctx.send(embed=build_points_ranking_embed(), view=PointsRankingPanelView())
-        conn = sqlite3.connect(DB_PATH)
-        cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('points_ranking_channel_id', ?)", (str(ctx.channel.id),))
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('points_ranking_message_id', ?)", (str(msg.id),))
-        conn.commit()
-        conn.close()
-        await ctx.message.delete()
+        await interaction.response.send_message(embed=build_points_ranking_embed(), view=PointsRankingPanelView())
+        msg = await interaction.original_response()
+        set_config_values({
+            "points_ranking_channel_id": str(interaction.channel_id),
+            "points_ranking_message_id": str(msg.id),
+        })
 
 
 async def setup(bot: commands.Bot):

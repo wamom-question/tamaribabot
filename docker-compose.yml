@@ -1,0 +1,9 @@
+services:
+  tamaribabot:
+    build: .
+    container_name: tamaribabot
+    restart: unless-stopped
+    environment:
+      DISCORD_TOKEN: ${DISCORD_TOKEN:?DISCORD_TOKEN is required}
+    volumes:
+      - ./data:/app/data
