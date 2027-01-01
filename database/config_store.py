@@ -1,12 +1,14 @@
-"""survivor_config テーブル（key/value形式の設定）への共通アクセス。
+"""survivor_config テーブル（ギルド単位のkey/value形式の設定）への共通アクセス。
 
 各cogに重複していた「設定テーブル初期化＋sqlite3接続＋INSERT OR REPLACE /
-SELECT」の定型処理をここに集約する。テーブル名・キー名・保存形式は従来通り。
+SELECT」の定型処理をここに集約する。設定はギルドごとに分離され、
+guild_id は必須引数（渡し忘れを型で防ぐ）。
 """
 import sqlite3
 from pathlib import Path
 
 from database.database import DB_PATH
+from database.guild_scope import claim_legacy_data, ensure_guild_schema
 
 
 def connect(db_path=DB_PATH) -> sqlite3.Connection:
@@ -20,39 +22,45 @@ def ensure_config_table(db_path=DB_PATH) -> None:
     try:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS survivor_config (
-                key TEXT PRIMARY KEY,
-                value TEXT
+                guild_id INTEGER NOT NULL DEFAULT 0,
+                key TEXT NOT NULL,
+                value TEXT,
+                PRIMARY KEY (guild_id, key)
             )
         """)
         conn.commit()
+        ensure_guild_schema(conn)
     finally:
         conn.close()
 
 
-def get_config_value(key: str, db_path=DB_PATH) -> str | None:
+def get_config_value(guild_id: int, key: str, db_path=DB_PATH) -> str | None:
     ensure_config_table(db_path)
     conn = connect(db_path)
     try:
+        claim_legacy_data(conn, guild_id)
         row = conn.execute(
-            "SELECT value FROM survivor_config WHERE key = ?", (key,)
+            "SELECT value FROM survivor_config WHERE guild_id = ? AND key = ?",
+            (int(guild_id), key),
         ).fetchone()
     finally:
         conn.close()
     return row[0] if row else None
 
 
-def set_config_values(values: dict[str, str], db_path=DB_PATH) -> None:
+def set_config_values(guild_id: int, values: dict[str, str], db_path=DB_PATH) -> None:
     ensure_config_table(db_path)
     conn = connect(db_path)
     try:
+        claim_legacy_data(conn, guild_id)
         conn.executemany(
-            "INSERT OR REPLACE INTO survivor_config (key, value) VALUES (?, ?)",
-            list(values.items()),
+            "INSERT OR REPLACE INTO survivor_config (guild_id, key, value) VALUES (?, ?, ?)",
+            [(int(guild_id), key, value) for key, value in values.items()],
         )
         conn.commit()
     finally:
         conn.close()
 
 
-def set_config_value(key: str, value: str, db_path=DB_PATH) -> None:
-    set_config_values({key: value}, db_path)
+def set_config_value(guild_id: int, key: str, value: str, db_path=DB_PATH) -> None:
+    set_config_values(guild_id, {key: value}, db_path)

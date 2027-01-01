@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH
 from database.config_store import get_config_value, set_config_value
+from database.guild_scope import guild_id_of
 from database.game_sessions import (
     delete_state,
     fetch_panel_message,
@@ -37,12 +38,12 @@ RATE_GAIN_BY_COUNT: dict[int, tuple[float, float]] = {
 }
 
 
-def set_spiral_result_channel_id(channel_id: int):
-    set_config_value("spiral_result_channel_id", str(channel_id))
+def set_spiral_result_channel_id(guild_id: int, channel_id: int):
+    set_config_value(guild_id, "spiral_result_channel_id", str(channel_id))
 
 
-def get_spiral_result_channel_id() -> int | None:
-    value = get_config_value("spiral_result_channel_id")
+def get_spiral_result_channel_id(guild_id: int) -> int | None:
+    value = get_config_value(guild_id, "spiral_result_channel_id")
     return int(value) if value else None
 
 
@@ -91,6 +92,7 @@ class SpiralPlayerState:
 class SpiralSession:
     host_id: int
     thread: discord.Thread
+    guild_id: int = 0
     participants: list[int] = field(default_factory=list)
     players: dict[int, SpiralPlayerState] = field(default_factory=dict)
     difficulty_rate: float = 30.0
@@ -136,6 +138,7 @@ manager = SpiralSessionManager()
 def spiral_to_state(session: SpiralSession) -> dict:
     return {
         "host_id": session.host_id,
+        "guild_id": session.guild_id or guild_id_of(session.thread),
         "thread_id": session.thread.id if session.thread is not None else None,
         "participants": list(session.participants),
         "players": {
@@ -164,7 +167,7 @@ def spiral_to_state(session: SpiralSession) -> dict:
 
 
 def spiral_from_state(state: dict, thread) -> SpiralSession:
-    session = SpiralSession(host_id=state["host_id"], thread=thread)
+    session = SpiralSession(host_id=state["host_id"], thread=thread, guild_id=state.get("guild_id") or guild_id_of(thread))
     session.participants = list(state.get("participants") or [])
     session.players = {
         int(uid): SpiralPlayerState(
@@ -191,7 +194,7 @@ def spiral_from_state(state: dict, thread) -> SpiralSession:
 def persist_spiral(session: SpiralSession) -> None:
     if session.thread is None:
         return
-    save_state(SPIRAL_MODE, session.thread.id, spiral_to_state(session))
+    save_state(SPIRAL_MODE, session.thread.id, spiral_to_state(session), guild_id=session.guild_id or guild_id_of(session.thread))
 
 
 def delete_spiral_state(session: SpiralSession) -> None:
@@ -541,12 +544,12 @@ async def publish_spiral_result(bot: commands.Bot, session: SpiralSession):
         st = session.players[uid]
         best_str = f"{st.best_clear} (Lv.{st.best_level})" if st.best_clear != "なし" else "記録なし"
         pts_add = calc_spiral_points_from_score(st.score)
-        new_pts, _ = add_player_points(uid, st.display_name, pts_add)
+        new_pts, _ = add_player_points(session.guild_id or guild_id_of(session.thread), uid, st.display_name, pts_add)
         member_lines.append(
             f"・<@{uid}>: 最高 **{best_str}** / スコア **{st.score}** pt (たまり場ポイント **+{pts_add:.2f} pts** → **{new_pts:.2f} pts**)"
         )
 
-    await update_points_ranking_board(bot)
+    await update_points_ranking_board(bot, session.guild_id or guild_id_of(session.thread))
 
     for idx, h in enumerate(session.played_history, start=1):
         rate_gain_lines.append(
@@ -564,7 +567,7 @@ async def publish_spiral_result(bot: commands.Bot, session: SpiralSession):
 
     await session.thread.send(embed=embed)
 
-    ch_id = get_spiral_result_channel_id()
+    ch_id = get_spiral_result_channel_id(session.guild_id or guild_id_of(session.thread))
     if ch_id:
         try:
             ch = bot.get_channel(ch_id) or await bot.fetch_channel(ch_id)
@@ -657,7 +660,7 @@ class SpiralJoinPanelView(discord.ui.View):
             )
 
         await thread.add_user(interaction.user)
-        session = SpiralSession(host_id=interaction.user.id, thread=thread)
+        session = SpiralSession(host_id=interaction.user.id, thread=thread, guild_id=interaction.guild_id or guild_id_of(thread))
         manager.sessions[thread.id] = session
 
         await interaction.response.send_message(f"✅ プライベートスレッドを作成しました！ 👉 {thread.mention}", ephemeral=True)
@@ -700,7 +703,7 @@ class SpiralCog(commands.Cog):
     @app_commands.guild_only()
     async def set_spiral_result_channel_cmd(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
         target = チャンネル or interaction.channel
-        set_spiral_result_channel_id(target.id)
+        set_spiral_result_channel_id(interaction.guild_id, target.id)
         await interaction.response.send_message(
             f"✅ 溜場螺旋の結果送信チャンネルを {target.mention} に登録しました。",
             ephemeral=True,

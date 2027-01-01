@@ -5,6 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH
 from database.config_store import ensure_config_table, get_config_value, set_config_values
+from database.guild_scope import claim_legacy_data, ensure_guild_schema
 
 SURVIVOR_BASE_VALUES: dict[str, float] = {
     "beginner": 5.0,
@@ -57,63 +58,75 @@ def _ensure_points_table(db_path=DB_PATH):
     cursor = conn.cursor()
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS player_ratings (
-            user_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL DEFAULT 0,
+            user_id INTEGER NOT NULL,
             user_name TEXT,
             rating REAL NOT NULL DEFAULT 0.0,
-            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (guild_id, user_id)
         )
     """)
     conn.commit()
+    ensure_guild_schema(conn)
     conn.close()
     ensure_config_table(db_path)
 
 
-def ensure_user_points_registered(user_id: int, user_name: str, db_path=DB_PATH) -> float:
+def ensure_user_points_registered(guild_id: int, user_id: int, user_name: str, db_path=DB_PATH) -> float:
     _ensure_points_table(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
+    claim_legacy_data(conn, guild_id)
     cursor.execute("""
-        INSERT OR IGNORE INTO player_ratings (user_id, user_name, rating, updated_at)
-        VALUES (?, ?, 0.0, CURRENT_TIMESTAMP)
-    """, (user_id, user_name))
-    cursor.execute("SELECT rating FROM player_ratings WHERE user_id = ?", (user_id,))
+        INSERT OR IGNORE INTO player_ratings (guild_id, user_id, user_name, rating, updated_at)
+        VALUES (?, ?, ?, 0.0, CURRENT_TIMESTAMP)
+    """, (int(guild_id), user_id, user_name))
+    cursor.execute(
+        "SELECT rating FROM player_ratings WHERE guild_id = ? AND user_id = ?",
+        (int(guild_id), user_id),
+    )
     row = cursor.fetchone()
     conn.commit()
     conn.close()
     return float(row[0]) if row else 0.0
 
 
-def get_player_points(user_id: int, db_path=DB_PATH) -> float:
+def get_player_points(guild_id: int, user_id: int, db_path=DB_PATH) -> float:
     _ensure_points_table(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
-    cursor.execute("SELECT rating FROM player_ratings WHERE user_id = ?", (user_id,))
+    claim_legacy_data(conn, guild_id)
+    cursor.execute(
+        "SELECT rating FROM player_ratings WHERE guild_id = ? AND user_id = ?",
+        (int(guild_id), user_id),
+    )
     row = cursor.fetchone()
     conn.close()
     return float(row[0]) if row else 0.0
 
 
-def set_player_points(user_id: int, user_name: str, points: float, db_path=DB_PATH) -> float:
+def set_player_points(guild_id: int, user_id: int, user_name: str, points: float, db_path=DB_PATH) -> float:
     _ensure_points_table(db_path)
     val = round(max(0.0, float(points)), 2)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
+    claim_legacy_data(conn, guild_id)
     cursor.execute("""
-        INSERT INTO player_ratings (user_id, user_name, rating, updated_at)
-        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(user_id) DO UPDATE SET
+        INSERT INTO player_ratings (guild_id, user_id, user_name, rating, updated_at)
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(guild_id, user_id) DO UPDATE SET
             user_name = excluded.user_name,
             rating = excluded.rating,
             updated_at = CURRENT_TIMESTAMP
-    """, (user_id, user_name, val))
+    """, (int(guild_id), user_id, user_name, val))
     conn.commit()
     conn.close()
     return val
 
 
-def add_player_points(user_id: int, user_name: str, delta: float, db_path=DB_PATH) -> tuple[float, float]:
-    current = ensure_user_points_registered(user_id, user_name, db_path)
-    updated = set_player_points(user_id, user_name, current + delta, db_path)
+def add_player_points(guild_id: int, user_id: int, user_name: str, delta: float, db_path=DB_PATH) -> tuple[float, float]:
+    current = ensure_user_points_registered(guild_id, user_id, user_name, db_path)
+    updated = set_player_points(guild_id, user_id, user_name, current + delta, db_path)
     return updated, round(updated - current, 2)
 
 
@@ -174,17 +187,18 @@ def calc_team_survivor_rating_gain(mode_type: str, eliminated_level: int) -> flo
     return float(TEAM_SURVIVOR_SOLO_TABLE.get(lvl, 0.0))
 
 
-def build_points_ranking_embed(db_path=DB_PATH) -> discord.Embed:
+def build_points_ranking_embed(guild_id: int, db_path=DB_PATH) -> discord.Embed:
     _ensure_points_table(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
+    claim_legacy_data(conn, guild_id)
     cursor.execute("""
         SELECT user_id, user_name, rating
         FROM player_ratings
-        WHERE rating > 0
+        WHERE guild_id = ? AND rating > 0
         ORDER BY rating DESC, updated_at ASC
         LIMIT 10
-    """)
+    """, (int(guild_id),))
     rows = cursor.fetchall()
     conn.close()
 
@@ -208,10 +222,10 @@ def build_points_ranking_embed(db_path=DB_PATH) -> discord.Embed:
     return embed
 
 
-async def update_points_ranking_board(bot: commands.Bot, db_path=DB_PATH):
+async def update_points_ranking_board(bot: commands.Bot, guild_id: int, db_path=DB_PATH):
     _ensure_points_table(db_path)
-    channel_id = get_config_value("points_ranking_channel_id", db_path)
-    message_id = get_config_value("points_ranking_message_id", db_path)
+    channel_id = get_config_value(guild_id, "points_ranking_channel_id", db_path)
+    message_id = get_config_value(guild_id, "points_ranking_message_id", db_path)
 
     if not channel_id or not message_id:
         return
@@ -219,7 +233,7 @@ async def update_points_ranking_board(bot: commands.Bot, db_path=DB_PATH):
     try:
         channel = bot.get_channel(int(channel_id)) or await bot.fetch_channel(int(channel_id))
         message = await channel.fetch_message(int(message_id))
-        await message.edit(embed=build_points_ranking_embed(db_path))
+        await message.edit(embed=build_points_ranking_embed(guild_id, db_path))
     except Exception as e:
         print(f"たまり場ポイントランキングの更新に失敗しました: {e}")
 
@@ -230,7 +244,7 @@ class PointsCheckPanelView(discord.ui.View):
 
     @discord.ui.button(label="✨ 自分のたまり場ポイントを確認する", style=discord.ButtonStyle.primary, custom_id="points_check_self_btn")
     async def check_self_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        pts = ensure_user_points_registered(interaction.user.id, interaction.user.display_name)
+        pts = ensure_user_points_registered(interaction.guild_id, interaction.user.id, interaction.user.display_name)
         await interaction.response.send_message(
             f"✨ **{interaction.user.display_name}** のたまり場ポイント: **{pts:.2f} pts**",
             ephemeral=True,
@@ -243,7 +257,7 @@ class PointsRankingPanelView(discord.ui.View):
 
     @discord.ui.button(label="🔄 ランキングを更新", style=discord.ButtonStyle.secondary, custom_id="points_ranking_refresh_btn")
     async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(embed=build_points_ranking_embed(), view=self)
+        await interaction.response.edit_message(embed=build_points_ranking_embed(interaction.guild_id), view=self)
 
 
 class RatingCog(commands.Cog):
@@ -271,9 +285,9 @@ class RatingCog(commands.Cog):
     @app_commands.guild_only()
     async def setup_points_ranking(self, interaction: discord.Interaction):
         _ensure_points_table()
-        await interaction.response.send_message(embed=build_points_ranking_embed(), view=PointsRankingPanelView())
+        await interaction.response.send_message(embed=build_points_ranking_embed(interaction.guild_id), view=PointsRankingPanelView())
         msg = await interaction.original_response()
-        set_config_values({
+        set_config_values(interaction.guild_id, {
             "points_ranking_channel_id": str(interaction.channel_id),
             "points_ranking_message_id": str(msg.id),
         })

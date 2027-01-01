@@ -22,6 +22,7 @@ import logging
 import sqlite3
 
 from database.config_store import connect
+from database.guild_scope import claim_legacy_data, ensure_guild_schema
 from database.database import DB_PATH
 
 logger = logging.getLogger(__name__)
@@ -34,31 +35,35 @@ def ensure_game_sessions_table(db_path=DB_PATH) -> None:
             CREATE TABLE IF NOT EXISTS game_sessions (
                 mode TEXT NOT NULL,
                 session_key TEXT NOT NULL,
+                guild_id INTEGER NOT NULL DEFAULT 0,
                 state_json TEXT NOT NULL,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 PRIMARY KEY (mode, session_key)
             )
         """)
         conn.commit()
+        ensure_guild_schema(conn)
     finally:
         conn.close()
 
 
-def save_state(mode: str, session_key, state: dict, db_path=DB_PATH) -> None:
+def save_state(mode: str, session_key, state: dict, *, guild_id: int, db_path=DB_PATH) -> None:
     """進行中状態を保存する。保存失敗でゲームを止めないよう例外は握る。"""
     try:
         ensure_game_sessions_table(db_path)
         conn = connect(db_path)
         try:
+            claim_legacy_data(conn, guild_id)
             conn.execute(
                 """
-                INSERT INTO game_sessions (mode, session_key, state_json, updated_at)
-                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                INSERT INTO game_sessions (mode, session_key, guild_id, state_json, updated_at)
+                VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ON CONFLICT(mode, session_key) DO UPDATE SET
+                    guild_id = excluded.guild_id,
                     state_json = excluded.state_json,
                     updated_at = CURRENT_TIMESTAMP
                 """,
-                (mode, str(session_key), json.dumps(state, ensure_ascii=False)),
+                (mode, str(session_key), int(guild_id), json.dumps(state, ensure_ascii=False)),
             )
             conn.commit()
         finally:
@@ -67,15 +72,22 @@ def save_state(mode: str, session_key, state: dict, db_path=DB_PATH) -> None:
         logger.exception("ゲーム状態の保存に失敗しました (mode=%s, key=%s)", mode, session_key)
 
 
-def load_states(mode: str, db_path=DB_PATH) -> list[tuple[str, dict]]:
+def load_states(mode: str, guild_id: int | None = None, db_path=DB_PATH) -> list[tuple[str, dict]]:
     """指定モードの保存済み状態を (session_key, state) のリストで返す。"""
     ensure_game_sessions_table(db_path)
     conn = connect(db_path)
     try:
-        rows = conn.execute(
-            "SELECT session_key, state_json FROM game_sessions WHERE mode = ? ORDER BY updated_at",
-            (mode,),
-        ).fetchall()
+        if guild_id is None:
+            rows = conn.execute(
+                "SELECT session_key, state_json FROM game_sessions WHERE mode = ? ORDER BY updated_at",
+                (mode,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT session_key, state_json FROM game_sessions "
+                "WHERE mode = ? AND guild_id = ? ORDER BY updated_at",
+                (mode, int(guild_id)),
+            ).fetchall()
     finally:
         conn.close()
 

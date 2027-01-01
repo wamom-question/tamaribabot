@@ -12,6 +12,7 @@ from cogs.competition.rating import (
     add_player_points,
     update_points_ranking_board,
 )
+from database.guild_scope import claim_legacy_data, ensure_guild_schema, guild_id_of
 from database.game_sessions import (
     delete_state,
     fetch_panel_message,
@@ -178,34 +179,39 @@ def init_survivor_db():
     cursor = conn.cursor()
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS survivor_records (
+            guild_id INTEGER NOT NULL DEFAULT 0,
             user_id INTEGER,
             user_name TEXT,
             mode_key TEXT,
             best_life INTEGER,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (user_id, mode_key)
+            PRIMARY KEY (guild_id, user_id, mode_key)
         )
     """)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS endurance_records (
+            guild_id INTEGER NOT NULL DEFAULT 0,
             user_id INTEGER,
             user_name TEXT,
             mode_key TEXT,
             max_level INTEGER,
             max_stage INTEGER,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (user_id, mode_key)
+            PRIMARY KEY (guild_id, user_id, mode_key)
         )
     """)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS survivor_config (
-            key TEXT PRIMARY KEY,
-            value TEXT
+            guild_id INTEGER NOT NULL DEFAULT 0,
+            key TEXT NOT NULL,
+            value TEXT,
+            PRIMARY KEY (guild_id, key)
         )
     """)
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS survivor_sessions (
             thread_id INTEGER PRIMARY KEY,
+            guild_id INTEGER NOT NULL DEFAULT 0,
             user_id INTEGER,
             mode_key TEXT,
             current_stage INTEGER,
@@ -214,46 +220,54 @@ def init_survivor_db():
         )
     """)
     conn.commit()
+    ensure_guild_schema(conn)
     conn.close()
 
 
-def set_survivor_result_channel_id(channel_id: int):
+def set_survivor_result_channel_id(guild_id: int, channel_id: int):
     init_survivor_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
+    claim_legacy_data(conn, guild_id)
     cursor.execute(
-        "INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('survivor_result_channel_id', ?)",
-        (str(channel_id),),
+        "INSERT OR REPLACE INTO survivor_config (guild_id, key, value) VALUES (?, 'survivor_result_channel_id', ?)",
+        (int(guild_id), str(channel_id)),
     )
     conn.commit()
     conn.close()
 
 
-def get_survivor_result_channel_id() -> int | None:
+def get_survivor_result_channel_id(guild_id: int) -> int | None:
     init_survivor_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'survivor_result_channel_id'")
+    claim_legacy_data(conn, guild_id)
+    cursor.execute(
+        "SELECT value FROM survivor_config WHERE guild_id = ? AND key = 'survivor_result_channel_id'",
+        (int(guild_id),),
+    )
     row = cursor.fetchone()
     conn.close()
     return int(row[0]) if row and row[0] else None
 
 
-def save_session(thread_id: int, user_id: int, mode_key: str, current_stage: int, life: int, used_songs: list):
+def save_session(guild_id: int, thread_id: int, user_id: int, mode_key: str, current_stage: int, life: int, used_songs: list):
     init_survivor_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     used_str = "|||".join(used_songs)
+    claim_legacy_data(conn, guild_id)
     cursor.execute("""
-        INSERT INTO survivor_sessions (thread_id, user_id, mode_key, current_stage, life, used_songs)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO survivor_sessions (thread_id, guild_id, user_id, mode_key, current_stage, life, used_songs)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(thread_id) DO UPDATE SET
+            guild_id = excluded.guild_id,
             user_id = excluded.user_id,
             mode_key = excluded.mode_key,
             current_stage = excluded.current_stage,
             life = excluded.life,
             used_songs = excluded.used_songs
-    """, (thread_id, user_id, mode_key, current_stage, life, used_str))
+    """, (thread_id, int(guild_id), user_id, mode_key, current_stage, life, used_str))
     conn.commit()
     conn.close()
 
@@ -267,35 +281,37 @@ def delete_session(thread_id: int):
     conn.close()
 
 
-def save_clear_record(user_id: int, user_name: str, mode_key: str, remaining_life: int):
+def save_clear_record(guild_id: int, user_id: int, user_name: str, mode_key: str, remaining_life: int):
     init_survivor_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
+    claim_legacy_data(conn, guild_id)
     cursor.execute(
-        "SELECT best_life FROM survivor_records WHERE user_id = ? AND mode_key = ?",
-        (user_id, mode_key)
+        "SELECT best_life FROM survivor_records WHERE guild_id = ? AND user_id = ? AND mode_key = ?",
+        (int(guild_id), user_id, mode_key)
     )
     row = cursor.fetchone()
     if row is None or remaining_life > row[0]:
         cursor.execute("""
-            INSERT INTO survivor_records (user_id, user_name, mode_key, best_life, updated_at)
-            VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(user_id, mode_key) DO UPDATE SET
+            INSERT INTO survivor_records (guild_id, user_id, user_name, mode_key, best_life, updated_at)
+            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(guild_id, user_id, mode_key) DO UPDATE SET
                 user_name = excluded.user_name,
                 best_life = excluded.best_life,
                 updated_at = CURRENT_TIMESTAMP
-        """, (user_id, user_name, mode_key, remaining_life))
+        """, (int(guild_id), user_id, user_name, mode_key, remaining_life))
     conn.commit()
     conn.close()
 
 
-def save_endurance_record(user_id: int, user_name: str, mode_key: str, final_level: int, total_stage: int):
+def save_endurance_record(guild_id: int, user_id: int, user_name: str, mode_key: str, final_level: int, total_stage: int):
     init_survivor_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
+    claim_legacy_data(conn, guild_id)
     cursor.execute(
-        "SELECT max_level, max_stage FROM endurance_records WHERE user_id = ? AND mode_key = ?",
-        (user_id, mode_key)
+        "SELECT max_level, max_stage FROM endurance_records WHERE guild_id = ? AND user_id = ? AND mode_key = ?",
+        (int(guild_id), user_id, mode_key)
     )
     row = cursor.fetchone()
     is_better = False
@@ -308,22 +324,23 @@ def save_endurance_record(user_id: int, user_name: str, mode_key: str, final_lev
 
     if is_better:
         cursor.execute("""
-            INSERT INTO endurance_records (user_id, user_name, mode_key, max_level, max_stage, updated_at)
-            VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-            ON CONFLICT(user_id, mode_key) DO UPDATE SET
+            INSERT INTO endurance_records (guild_id, user_id, user_name, mode_key, max_level, max_stage, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(guild_id, user_id, mode_key) DO UPDATE SET
                 user_name = excluded.user_name,
                 max_level = excluded.max_level,
                 max_stage = excluded.max_stage,
                 updated_at = CURRENT_TIMESTAMP
-        """, (user_id, user_name, mode_key, final_level, total_stage))
+        """, (int(guild_id), user_id, user_name, mode_key, final_level, total_stage))
     conn.commit()
     conn.close()
 
 
-def build_ranking_embed() -> discord.Embed:
+def build_ranking_embed(guild_id: int) -> discord.Embed:
     init_survivor_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
+    claim_legacy_data(conn, guild_id)
 
     embed = discord.Embed(
         title="🏆 たまり場サバイバー 歴代TOP3ランキング 🏆",
@@ -338,10 +355,10 @@ def build_ranking_embed() -> discord.Embed:
         cursor.execute("""
             SELECT user_id, user_name, best_life
             FROM survivor_records
-            WHERE mode_key = ?
+            WHERE guild_id = ? AND mode_key = ?
             ORDER BY best_life DESC, updated_at ASC
             LIMIT 3
-        """, (mode_key,))
+        """, (int(guild_id), mode_key))
         rows = cursor.fetchall()
         if not rows:
             rank_text = "まだクリア者がいません"
@@ -367,10 +384,10 @@ def build_ranking_embed() -> discord.Embed:
         cursor.execute("""
             SELECT user_id, user_name, max_level, max_stage
             FROM endurance_records
-            WHERE mode_key = ?
+            WHERE guild_id = ? AND mode_key = ?
             ORDER BY max_stage DESC, max_level DESC, updated_at ASC
             LIMIT 3
-        """, (sub_key,))
+        """, (int(guild_id), sub_key))
         rows = cursor.fetchall()
         if rows:
             lines = [
@@ -384,13 +401,20 @@ def build_ranking_embed() -> discord.Embed:
     return embed
 
 
-async def update_ranking_board(bot: commands.Bot):
+async def update_ranking_board(bot: commands.Bot, guild_id: int):
     init_survivor_db()
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'ranking_channel_id'")
+    claim_legacy_data(conn, guild_id)
+    cursor.execute(
+        "SELECT value FROM survivor_config WHERE guild_id = ? AND key = 'ranking_channel_id'",
+        (int(guild_id),),
+    )
     ch_row = cursor.fetchone()
-    cursor.execute("SELECT value FROM survivor_config WHERE key = 'ranking_message_id'")
+    cursor.execute(
+        "SELECT value FROM survivor_config WHERE guild_id = ? AND key = 'ranking_message_id'",
+        (int(guild_id),),
+    )
     msg_row = cursor.fetchone()
     conn.close()
 
@@ -400,7 +424,7 @@ async def update_ranking_board(bot: commands.Bot):
     try:
         channel = bot.get_channel(int(ch_row[0])) or await bot.fetch_channel(int(ch_row[0]))
         message = await channel.fetch_message(int(msg_row[0]))
-        await message.edit(embed=build_ranking_embed())
+        await message.edit(embed=build_ranking_embed(guild_id))
     except Exception as e:
         print(f"ランキングメッセージの更新に失敗しました: {e}")
 
@@ -545,6 +569,7 @@ class _RestoredUser:
 def survivor_to_state(game: "SurvivorGame") -> dict:
     return {
         "user_id": game.user_id,
+        "guild_id": game.guild_id,
         "user_name": game.user_name,
         "thread_id": game.thread.id if game.thread is not None else None,
         "mode_key": game.mode_key,
@@ -563,6 +588,7 @@ def survivor_from_state(state: dict, bot, thread, user=None) -> "SurvivorGame":
     if user is None:
         user = _RestoredUser(state["user_id"], state.get("user_name") or f"ID:{state['user_id']}")
     game = SurvivorGame(bot, user, thread, state["mode_key"])
+    game.guild_id = state.get("guild_id") or guild_id_of(thread)
     game.current_stage = state.get("current_stage", 1)
     game.life = state.get("life", game.config["initial_life"])
     game.used_songs = list(state.get("used_songs") or [])
@@ -581,7 +607,7 @@ def survivor_from_state(state: dict, bot, thread, user=None) -> "SurvivorGame":
 def persist_survivor(game: "SurvivorGame") -> None:
     if game.thread is None or game.is_finished:
         return
-    save_state(SURVIVOR_MODE, game.thread.id, survivor_to_state(game))
+    save_state(SURVIVOR_MODE, game.thread.id, survivor_to_state(game), guild_id=game.guild_id)
 
 
 def delete_survivor_state(game: "SurvivorGame") -> None:
@@ -598,6 +624,7 @@ class SurvivorGame:
         self.user_id = user.id if user is not None else None
         self.user_name = user.display_name if user is not None else "不明"
         self.thread = thread
+        self.guild_id = guild_id_of(thread)
         self.mode_key = mode_key
         self.is_finished = False
         self.current_song = None
@@ -642,7 +669,7 @@ class SurvivorGame:
         self.played_song_logs = []
         self.stage_snapshots.clear()
         self.confirmed_stage_results.clear()
-        save_session(self.thread.id, self.user.id, self.mode_key, self.current_stage, self.life, self.used_songs)
+        save_session(self.guild_id, self.thread.id, self.user.id, self.mode_key, self.current_stage, self.life, self.used_songs)
         await self.send_stage_message()
 
     def get_song_level_and_diff(self):
@@ -885,8 +912,8 @@ async def apply_survivor_result(
         endured_songs = max(0, total_stage_num - 1) if game.config["is_endurance"] else 0
 
         if game.config["is_endurance"]:
-            save_endurance_record(game.user.id, game.user.display_name, game.mode_key, parse_base_level(song_level), total_stage_num)
-            await update_ranking_board(game.bot)
+            save_endurance_record(game.guild_id, game.user.id, game.user.display_name, game.mode_key, parse_base_level(song_level), total_stage_num)
+            await update_ranking_board(game.bot, game.guild_id)
             await game.thread.send(
                 f"💀 **ゲームオーバー！**\n<@{game.user.id}> さんは **{total_stage_num}曲目** ({song_diff} Lv.{song_level}) でLIFEが0になりました……。",
                 view=RetryView(game.mode_key),
@@ -904,8 +931,8 @@ async def apply_survivor_result(
     if not game.config["is_endurance"] and game.current_stage >= 7:
         game.is_finished = True
         delete_survivor_state(game)
-        save_clear_record(game.user.id, game.user.display_name, game.mode_key, game.life)
-        await update_ranking_board(game.bot)
+        save_clear_record(game.guild_id, game.user.id, game.user.display_name, game.mode_key, game.life)
+        await update_ranking_board(game.bot, game.guild_id)
         await game.thread.send(
             f"🏆 **全ステージクリアおめでとうございます！**\n<@{game.user.id}> さんは全7ステージを生存しました！ 残りLIFE: ❤️ **{game.life}**",
             view=RetryView(game.mode_key),
@@ -915,7 +942,7 @@ async def apply_survivor_result(
         return
 
     game.current_stage += 1
-    save_session(game.thread.id, game.user.id, game.mode_key, game.current_stage, game.life, game.used_songs)
+    save_session(game.guild_id, game.thread.id, game.user.id, game.mode_key, game.current_stage, game.life, game.used_songs)
     await game.send_stage_message()
 
 
@@ -926,15 +953,15 @@ async def send_survivor_result(game: SurvivorGame, cleared: bool, final_level, f
         max_life=game.config["max_life"],
         endured_songs=endured_songs,
     )
-    new_pts, _ = add_player_points(game.user.id, game.user.display_name, gain)
-    await update_points_ranking_board(game.bot)
+    new_pts, _ = add_player_points(game.guild_id, game.user.id, game.user.display_name, gain)
+    await update_points_ranking_board(game.bot, game.guild_id)
 
     songs_list_text = "\n".join(
         f"{idx + 1}. 【{s['difficulty']} {s['level']}】{s['title']} — 失点: **{s['miss_count']}**"
         for idx, s in enumerate(game.played_song_logs)
     ) or "なし"
 
-    result_channel_id = get_survivor_result_channel_id()
+    result_channel_id = get_survivor_result_channel_id(game.guild_id)
     if not result_channel_id:
         return
     try:
@@ -1043,7 +1070,7 @@ class SurvivorCog(commands.Cog):
     @app_commands.guild_only()
     async def set_survivor_result_channel(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
         target = チャンネル or interaction.channel
-        set_survivor_result_channel_id(target.id)
+        set_survivor_result_channel_id(interaction.guild_id, target.id)
         await interaction.response.send_message(
             f"✅ サバイバーの結果送信チャンネルを {target.mention} に登録しました。",
             ephemeral=True,
@@ -1065,13 +1092,14 @@ class SurvivorCog(commands.Cog):
     @app_commands.guild_only()
     async def setup_survivor_ranking(self, interaction: discord.Interaction):
         init_survivor_db()
-        embed = build_ranking_embed()
+        embed = build_ranking_embed(interaction.guild_id)
         await interaction.response.send_message(embed=embed)
         msg = await interaction.original_response()
         conn = sqlite3.connect(DB_PATH)
         cursor = conn.cursor()
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('ranking_channel_id', ?)", (str(interaction.channel_id),))
-        cursor.execute("INSERT OR REPLACE INTO survivor_config (key, value) VALUES ('ranking_message_id', ?)", (str(msg.id),))
+        claim_legacy_data(conn, interaction.guild_id)
+        cursor.execute("INSERT OR REPLACE INTO survivor_config (guild_id, key, value) VALUES (?, 'ranking_channel_id', ?)", (int(interaction.guild_id), str(interaction.channel_id)))
+        cursor.execute("INSERT OR REPLACE INTO survivor_config (guild_id, key, value) VALUES (?, 'ranking_message_id', ?)", (int(interaction.guild_id), str(msg.id)))
         conn.commit()
         conn.close()
 

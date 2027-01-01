@@ -87,13 +87,26 @@ class Database:
 
             await db.execute("""
                 CREATE TABLE IF NOT EXISTS player_ratings (
-                    user_id INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL DEFAULT 0,
+                    user_id INTEGER NOT NULL,
                     user_name TEXT,
                     rating REAL NOT NULL DEFAULT 0.0,
-                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (guild_id, user_id)
                 )
             """)
             await db.commit()
+
+        # 複数ギルド対応: 既存テーブルの guild_id 移行（同期接続で一度だけ）
+        import sqlite3 as _sqlite3
+
+        from database.guild_scope import ensure_guild_schema
+
+        _conn = _sqlite3.connect(self.db_path)
+        try:
+            ensure_guild_schema(_conn)
+        finally:
+            _conn.close()
 
         await self.import_songs()
         print("データベースの初期化が完了しました！")

@@ -7,6 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 from database.database import DB_PATH, search_songs
 from database.config_store import get_config_value, set_config_value
+from database.guild_scope import guild_id_of
 from database.game_sessions import (
     delete_state,
     fetch_panel_message,
@@ -37,12 +38,12 @@ def parse_optional_non_negative_int(raw_val: str | None) -> int:
     return val
 
 
-def set_match_result_channel_id(channel_id: int):
-    set_config_value("match_result_channel_id", str(channel_id))
+def set_match_result_channel_id(guild_id: int, channel_id: int):
+    set_config_value(guild_id, "match_result_channel_id", str(channel_id))
 
 
-def get_match_result_channel_id() -> int | None:
-    value = get_config_value("match_result_channel_id")
+def get_match_result_channel_id(guild_id: int) -> int | None:
+    value = get_config_value(guild_id, "match_result_channel_id")
     return int(value) if value else None
 
 
@@ -105,8 +106,9 @@ def schedule_match_thread_close(
 
 
 class MatchData:
-    def __init__(self, host_id, participants, thread: discord.Thread | None = None):
+    def __init__(self, host_id, participants, thread: discord.Thread | None = None, guild_id: int = 0):
         self.match_id = None
+        self.guild_id = guild_id or guild_id_of(thread)
         self.host_id = host_id
         self.participants = participants
         self.thread = thread
@@ -165,6 +167,7 @@ def _message_id(message) -> int | None:
 def match_to_state(match: MatchData) -> dict:
     return {
         "match_id": match.match_id,
+        "guild_id": match.guild_id or guild_id_of(match.thread),
         "host_id": match.host_id,
         "participants": list(match.participants),
         "thread_id": match.thread.id if match.thread is not None else None,
@@ -204,6 +207,7 @@ def match_to_state(match: MatchData) -> dict:
 def match_from_state(state: dict) -> MatchData:
     match = MatchData(host_id=state["host_id"], participants=list(state["participants"]))
     match.match_id = state.get("match_id")
+    match.guild_id = state.get("guild_id") or 0
     match.team_a = list(state.get("team_a") or [])
     match.team_b = list(state.get("team_b") or [])
     match.songs_per_team = state.get("songs_per_team", 3)
@@ -246,7 +250,7 @@ def match_from_state(state: dict) -> MatchData:
 def persist_match(match: MatchData) -> None:
     if match.match_id is None:
         return
-    save_state(MATCH_MODE, match.match_id, match_to_state(match))
+    save_state(MATCH_MODE, match.match_id, match_to_state(match), guild_id=match.guild_id or guild_id_of(match.thread))
 
 
 def delete_match_state(match: MatchData) -> None:
@@ -274,7 +278,7 @@ class MatchCog(commands.Cog):
     @app_commands.guild_only()
     async def set_match_result_channel(self, interaction: discord.Interaction, チャンネル: discord.TextChannel | discord.Thread | None = None):
         target = チャンネル or interaction.channel
-        set_match_result_channel_id(target.id)
+        set_match_result_channel_id(interaction.guild_id, target.id)
         await interaction.response.send_message(
             f"✅ 対抗戦の最終結果送信チャンネルを {target.mention} に登録しました。",
             ephemeral=True,
@@ -1014,7 +1018,7 @@ class ScoreConfirmView(discord.ui.View):
 
                 gains = calc_match_points_gains(match.team_a, match.team_b, user_pts, winner)
                 for uid, pts_gain in gains.items():
-                    add_player_points(uid, self.member_names.get(uid, f"ID:{uid}"), pts_gain)
+                    add_player_points(match.guild_id or guild_id_of(match.thread), uid, self.member_names.get(uid, f"ID:{uid}"), pts_gain)
 
                 await interaction.channel.send(
                     embed=discord.Embed(
@@ -1037,7 +1041,7 @@ class ScoreConfirmView(discord.ui.View):
 
 
 async def send_match_public_result(bot: commands.Bot, match: MatchData, winner_text: str, color: discord.Color, gains: dict[int, float]):
-    channel_id = get_match_result_channel_id()
+    channel_id = get_match_result_channel_id(match.guild_id or guild_id_of(match.thread))
     if not channel_id:
         return
     try:

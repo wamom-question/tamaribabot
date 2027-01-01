@@ -13,6 +13,7 @@ from cogs.competition.rating import (
     update_points_ranking_board,
 )
 from database.config_store import get_config_value, set_config_value
+from database.guild_scope import guild_id_of
 from database.game_sessions import (
     delete_state,
     fetch_panel_message,
@@ -47,12 +48,12 @@ def parse_optional_non_negative_int(raw_val: str | None) -> int:
     return val
 
 
-def set_survivor_result_channel_id(channel_id: int):
-    set_config_value("survivor_result_channel_id", str(channel_id))
+def set_survivor_result_channel_id(guild_id: int, channel_id: int):
+    set_config_value(guild_id, "survivor_result_channel_id", str(channel_id))
 
 
-def get_survivor_result_channel_id() -> int | None:
-    value = get_config_value("survivor_result_channel_id")
+def get_survivor_result_channel_id(guild_id: int) -> int | None:
+    value = get_config_value(guild_id, "survivor_result_channel_id")
     return int(value) if value else None
 
 
@@ -251,6 +252,7 @@ class ProxySelectView(discord.ui.View):
 def team_survivor_to_state(session: "TeamSurvivorGameSession") -> dict:
     return {
         "host_id": session.host_id,
+        "guild_id": session.guild_id,
         "host_name": session.host_name,
         "thread_id": session.thread.id if session.thread is not None else None,
         "participants": session.participants,
@@ -276,6 +278,7 @@ def team_survivor_to_state(session: "TeamSurvivorGameSession") -> dict:
 def team_survivor_from_state(state: dict, bot, thread, host=None) -> "TeamSurvivorGameSession":
     session = TeamSurvivorGameSession(bot, host, thread)
     session.host_id = state.get("host_id")
+    session.guild_id = state.get("guild_id") or guild_id_of(thread)
     session.host_name = state.get("host_name") or session.host_name
     session.participants = int_key_dict(state.get("participants"))
     session.config = state.get("config") or {}
@@ -301,7 +304,7 @@ def team_survivor_from_state(state: dict, bot, thread, host=None) -> "TeamSurviv
 def persist_team_survivor(session: "TeamSurvivorGameSession") -> None:
     if session.thread is None:
         return
-    save_state(TEAM_SURVIVOR_MODE, session.thread.id, team_survivor_to_state(session))
+    save_state(TEAM_SURVIVOR_MODE, session.thread.id, team_survivor_to_state(session), guild_id=session.guild_id)
 
 
 def delete_team_survivor_state(session: "TeamSurvivorGameSession") -> None:
@@ -317,6 +320,7 @@ class TeamSurvivorGameSession:
         self.host_id = host.id if host is not None else None
         self.host_name = host.display_name if host is not None else "不明"
         self.thread = thread
+        self.guild_id = guild_id_of(thread)
         self.setup_message = None
         self.finished = False
         self.participants = {}
@@ -619,8 +623,8 @@ class TeamSurvivorGameSession:
         for uid, d in self.participants.items():
             elim_lvl = d.get("eliminated_level") or self.current_level
             gain = calc_team_survivor_rating_gain("solo", elim_lvl)
-            add_player_points(uid, d["name"], gain)
-        await update_points_ranking_board(self.bot)
+            add_player_points(self.guild_id, uid, d["name"], gain)
+        await update_points_ranking_board(self.bot, self.guild_id)
 
         embed = discord.Embed(
             title="🏆 みんなでタマリバー 決着！ 🏆",
@@ -642,8 +646,8 @@ class TeamSurvivorGameSession:
         persist_team_survivor(self)
         gain = calc_team_survivor_rating_gain("coop", self.current_level)
         for uid, d in self.participants.items():
-            add_player_points(uid, d["name"], gain)
-        await update_points_ranking_board(self.bot)
+            add_player_points(self.guild_id, uid, d["name"], gain)
+        await update_points_ranking_board(self.bot, self.guild_id)
 
         embed = discord.Embed(
             title="💀 協力モード ゲーム終了",
@@ -687,7 +691,7 @@ class TeamSurvivorGameSession:
         self.close_task = asyncio.create_task(close_later())
 
     async def send_public_result(self, mode_desc: str, winner_text: str, ranking_lines: list):
-        result_channel_id = get_survivor_result_channel_id()
+        result_channel_id = get_survivor_result_channel_id(self.guild_id)
         if not result_channel_id:
             return
         try:

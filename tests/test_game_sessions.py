@@ -15,9 +15,9 @@ from database.game_sessions import delete_state, load_states, save_state  # noqa
 
 def test_save_load_delete_roundtrip(tmp_path):
     db = tmp_path / "test.db"
-    save_state("match", 123, {"a": 1, "名前": "テスト"}, db_path=db)
-    save_state("match", 123, {"a": 2}, db_path=db)  # 上書き
-    save_state("spiral", 999, {"b": 3}, db_path=db)
+    save_state("match", 123, {"a": 1, "名前": "テスト"}, guild_id=111, db_path=db)
+    save_state("match", 123, {"a": 2}, guild_id=111, db_path=db)  # 上書き
+    save_state("spiral", 999, {"b": 3}, guild_id=111, db_path=db)
 
     assert load_states("match", db_path=db) == [("123", {"a": 2})]
     assert load_states("spiral", db_path=db) == [("999", {"b": 3})]
@@ -236,7 +236,7 @@ def _patch_store(monkeypatch, module, db):
     monkeypatch.setattr(module, "load_states", lambda mode: load_states(mode, db_path=db))
     monkeypatch.setattr(module, "delete_state", lambda mode, key: delete_state(mode, key, db_path=db))
     monkeypatch.setattr(
-        module, "save_state", lambda mode, key, state: save_state(mode, key, state, db_path=db)
+        module, "save_state", lambda mode, key, state, guild_id=0: save_state(mode, key, state, guild_id=guild_id, db_path=db)
     )
 
 
@@ -257,7 +257,7 @@ def test_restore_spiral_after_restart(tmp_path, monkeypatch):
     session.current_song = {"title": "曲", "difficulty": "MASTER", "level": "30", "base_level": 30}
     session.round_inputs = {1: "AP"}
     session.started = True
-    save_state("spiral", 555, spiral_to_state(session), db_path=db)
+    save_state("spiral", 555, spiral_to_state(session), guild_id=111, db_path=db)
 
     _patch_store(monkeypatch, spiral_mod, db)
     spiral_mod.manager.sessions.clear()
@@ -283,7 +283,7 @@ def test_restore_match_after_restart(tmp_path, monkeypatch):
     match.team_a = [1]
     match.team_b = [2]
     match.started = True
-    save_state("match", 7, match_to_state(match), db_path=db)
+    save_state("match", 7, match_to_state(match), guild_id=111, db_path=db)
 
     _patch_store(monkeypatch, match_mod, db)
     bot = FakeBot({444: thread})
@@ -298,7 +298,7 @@ def test_restore_discards_missing_thread(tmp_path, monkeypatch):
     import cogs.competition.spiral as spiral_mod
 
     db = tmp_path / "test.db"
-    save_state("spiral", 404, {"host_id": 1, "thread_id": 404}, db_path=db)
+    save_state("spiral", 404, {"host_id": 1, "thread_id": 404}, guild_id=111, db_path=db)
     _patch_store(monkeypatch, spiral_mod, db)
     bot = FakeBot({})
     asyncio.run(spiral_mod.restore_spirals(bot))

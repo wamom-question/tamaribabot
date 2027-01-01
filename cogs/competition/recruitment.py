@@ -20,6 +20,7 @@ def recruitment_to_state(recruitment: dict) -> dict:
     thread = recruitment.get("thread")
     return {
         "id": recruitment["id"],
+        "guild_id": recruitment.get("guild_id") or 0,
         "host_id": recruitment["host_id"],
         "host_name": recruitment["host_name"],
         "max_people": recruitment["max_people"],
@@ -37,6 +38,7 @@ def recruitment_to_state(recruitment: dict) -> dict:
 def recruitment_from_state(state: dict) -> dict:
     return {
         "id": state["id"],
+        "guild_id": state.get("guild_id") or 0,
         "host_id": state["host_id"],
         "host_name": state["host_name"],
         "max_people": state["max_people"],
@@ -53,7 +55,7 @@ def recruitment_from_state(state: dict) -> dict:
 
 
 def persist_recruitment(recruitment: dict) -> None:
-    save_state(RECRUITMENT_MODE, recruitment["id"], recruitment_to_state(recruitment))
+    save_state(RECRUITMENT_MODE, recruitment["id"], recruitment_to_state(recruitment), guild_id=recruitment.get("guild_id") or 0)
 
 
 class RecruitmentCog(commands.Cog):
@@ -61,7 +63,6 @@ class RecruitmentCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.recruitments = {}
-        self.next_recruitment_id = 1
         self._restored = False
 
     @commands.Cog.listener()
@@ -116,6 +117,7 @@ class RecruitmentCog(commands.Cog):
         name="対抗戦募集",
         description="プロセカ対抗戦の参加者を募集します"
     )
+    @app_commands.guild_only()
     @app_commands.describe(
         人数="募集する人数",
         時間="開催日時",
@@ -143,11 +145,12 @@ class RecruitmentCog(commands.Cog):
             )
             return
 
-        recruitment_id = self.next_recruitment_id
-        self.next_recruitment_id += 1
+        # 複数ギルドで衝突しないよう、全体一意なinteraction IDを募集IDにする
+        recruitment_id = interaction.id
 
         recruitment_data = {
             "id": recruitment_id,
+            "guild_id": interaction.guild_id or 0,
             "host_id": interaction.user.id,
             "host_name": interaction.user.display_name,
             "max_people": 人数,
@@ -458,6 +461,7 @@ class RecruitmentView(discord.ui.View):
         match = MatchData(
             host_id=recruitment["host_id"],
             participants=list(participants),
+            guild_id=recruitment.get("guild_id") or interaction.guild_id or 0,
         )
         match.match_id = match_id
 
@@ -553,7 +557,6 @@ async def restore_recruitments(cog: RecruitmentCog):
             if recruitment.get("thread_id"):
                 recruitment["thread"] = await resolve_channel(cog.bot, recruitment["thread_id"])
             cog.recruitments[recruitment["id"]] = recruitment
-            cog.next_recruitment_id = max(cog.next_recruitment_id, recruitment["id"] + 1)
 
             view = RecruitmentView(cog, recruitment["id"])
             message = await fetch_panel_message(channel, recruitment.get("message_id"))
