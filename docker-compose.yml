@@ -1,26 +1,58 @@
+# 自宅サーバーで運用する前提の構成。
+# PostgreSQL と SEKAI-calc をあわせて常駐させる。
 services:
   tamaribabot:
     build: .
     container_name: tamaribabot
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      sekai-calc:
+        condition: service_healthy
     environment:
       DISCORD_TOKEN: ${DISCORD_TOKEN:?DISCORD_TOKEN is required}
-      SONGS_AUTO_UPDATE: ${SONGS_AUTO_UPDATE:-0}
-      # リザルトOCR: none（既定・手入力のみ）/ api / sekai-calc
-      OCR_PROVIDER: ${OCR_PROVIDER:-none}
+      DATABASE_URL: postgresql://tamariba:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/tamariba
+      SONGS_AUTO_UPDATE: ${SONGS_AUTO_UPDATE:-1}
+      # リザルトOCR: sekai-calc（既定・同梱常駐）/ api / none
+      OCR_PROVIDER: ${OCR_PROVIDER:-sekai-calc}
       OCR_API_URL: ${OCR_API_URL:-https://nenelobo-calc.wamom.f5.si}
       OCR_API_KEY: ${OCR_API_KEY:-}
       OCR_SEKAI_CALC_URL: ${OCR_SEKAI_CALC_URL:-http://sekai-calc:5000}
+      JACKET_CACHE_DIR: data/assets/jackets
+      JACKET_CACHE_MAX_MB: ${JACKET_CACHE_MAX_MB:-2048}
     volumes:
       - ./data:/app/data
 
-  # SEKAI-calc（OCR_PROVIDER=sekai-calc のときだけ使う）。
-  # profile付きなので通常起動では立ち上がらない:
-  #   OCR_PROVIDER=sekai-calc docker compose --profile ocr up -d --build
+  postgres:
+    image: postgres:16-alpine
+    container_name: tamaribabot-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: tamariba
+      POSTGRES_USER: tamariba
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tamariba -d tamariba"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  # SEKAI-calc（OCR用サイドカー、常駐必須）
   sekai-calc:
     build: https://github.com/wamom-question/SEKAI-calc.git
     container_name: tamaribabot-sekai-calc
     restart: unless-stopped
-    profiles: [ocr]
     environment:
       PORT: 5000
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+
+volumes:
+  pgdata:

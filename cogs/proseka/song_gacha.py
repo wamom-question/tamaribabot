@@ -1,3 +1,5 @@
+import asyncio
+import io
 import random
 import re
 from pathlib import Path
@@ -9,6 +11,8 @@ from discord import app_commands
 from discord.ext import commands
 
 DB_PATH = Path("data/community.db")
+
+from database.jacket_card import make_song_card_file
 
 
 def parse_base_level(lvl) -> int:
@@ -50,6 +54,17 @@ async def fetch_candidate_songs(
         if r["title"] not in excluded_set
     ]
 
+
+
+async def attach_song_card(embed: discord.Embed, song: dict):
+    """ジャケット付きカード画像を生成してEmbedに添付する。失敗時は添付なし。"""
+    payload = await asyncio.to_thread(
+        make_song_card_file, song["title"], song["difficulty"], str(song["level"])
+    )
+    if not payload:
+        return None
+    embed.set_image(url="attachment://song_card.png")
+    return discord.File(io.BytesIO(payload), filename="song_card.png")
 
 class GachaRerollView(discord.ui.View):
     def __init__(
@@ -102,6 +117,7 @@ class GachaRerollView(discord.ui.View):
         except Exception:
             pass
 
+        card_file = await attach_song_card(embed, chosen)
         new_view = GachaRerollView(
             self.difficulties,
             self.min_level,
@@ -109,7 +125,7 @@ class GachaRerollView(discord.ui.View):
             self.excluded_titles,
             chosen["title"]
         )
-        await interaction.response.send_message(embed=embed, view=new_view)
+        await interaction.response.send_message(embed=embed, view=new_view, file=card_file) if card_file else await interaction.response.send_message(embed=embed, view=new_view)
 
     @discord.ui.button(label="同じ条件で再度選曲する", style=discord.ButtonStyle.primary, emoji="🔄")
     async def reroll_same(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -272,8 +288,11 @@ class SongGachaCog(commands.Cog):
             excluded_titles=excluded_titles,
             current_song_title=chosen["title"]
         )
-
-        await interaction.response.send_message(embed=embed, view=view)
+        card_file = await attach_song_card(embed, chosen)
+        if card_file:
+            await interaction.response.send_message(embed=embed, view=view, file=card_file)
+        else:
+            await interaction.response.send_message(embed=embed, view=view)
 
 
 async def setup(bot: commands.Bot):

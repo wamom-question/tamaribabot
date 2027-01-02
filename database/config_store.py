@@ -9,6 +9,7 @@ from pathlib import Path
 
 from database.database import DB_PATH
 from database.guild_scope import claim_legacy_data, ensure_guild_schema
+from database.pg_store import database_url_configured, pg_get_config_value, pg_set_config_values
 
 
 def connect(db_path=DB_PATH) -> sqlite3.Connection:
@@ -35,6 +36,8 @@ def ensure_config_table(db_path=DB_PATH) -> None:
 
 
 def get_config_value(guild_id: int, key: str, db_path=DB_PATH) -> str | None:
+    if database_url_configured():
+        return pg_get_config_value(guild_id, key)
     ensure_config_table(db_path)
     conn = connect(db_path)
     try:
@@ -49,6 +52,9 @@ def get_config_value(guild_id: int, key: str, db_path=DB_PATH) -> str | None:
 
 
 def set_config_values(guild_id: int, values: dict[str, str], db_path=DB_PATH) -> None:
+    if database_url_configured():
+        pg_set_config_values(guild_id, values)
+        return
     ensure_config_table(db_path)
     conn = connect(db_path)
     try:

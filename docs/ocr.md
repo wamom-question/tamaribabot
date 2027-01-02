@@ -11,8 +11,9 @@
 
 ## 方式の選択（OCR_PROVIDER）
 
-`.env` の `OCR_PROVIDER` で選びます。既定は `none`（手入力のみで、
-画像入力ボタン自体が表示されません）。
+`.env` の `OCR_PROVIDER` で選びます。compose 既定は `sekai-calc`
+（同梱サイドカー常駐）です。`none` にすると手入力のみで、
+画像入力ボタン自体が表示されません。
 
 ### api（ネネロボ公開API）
 
@@ -31,10 +32,10 @@ https://github.com/wamom-question/NENELoBo/blob/main/docs/api.md を参照。
 ### sekai-calc（同梱サイドカー）
 
 [SEKAI-calc](https://github.com/wamom-question/SEKAI-calc)（MIT）を
-composeのprofileで一緒に起動します。通常起動では立ち上がりません。
+composeの常駐サービスとして一緒に起動します。
 
 ```sh
-OCR_PROVIDER=sekai-calc docker compose --profile ocr up -d --build
+docker compose up -d --build
 ```
 
 判定数のみ読み取ります（曲名・難易度・認証・キューなし）。

@@ -1,6 +1,7 @@
 # main.py
 
-from database.database import Database
+from database.database import DB_PATH, Database
+from database.pg_store import ensure_pg_schema, get_database_url, migrate_from_sqlite
 import logging
 import os
 from pathlib import Path
@@ -44,6 +45,15 @@ class CommunityHubBot(commands.Bot):
         self.db = Database()
 
     async def setup_hook(self):
+        # PostgreSQL必須（DATABASE_URL未設定ならここで止まる）
+        get_database_url()
+        ensure_pg_schema()
+        migrated = migrate_from_sqlite(DB_PATH)
+        if migrated["config"] or migrated["ratings"]:
+            logger.info(
+                "SQLiteからPostgreSQLへ移行しました: 設定%d件 / ポイント%d件",
+                migrated["config"], migrated["ratings"],
+            )
         await self.db.initialize()
 
         """Bot起動時に一度だけ実行される処理"""

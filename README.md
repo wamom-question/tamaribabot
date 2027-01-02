@@ -3,7 +3,7 @@
 プロセカのコミュニティサーバー「豆腐のたまり場」向けに開発された、多機能 Discord Bot です。  
 対抗戦の募集〜進行管理、サバイバル企画、レート変動型のチャレンジモード、選曲ガチャ、ポイントランキングなどを Discord の UI（ボタン・セレクトメニュー・モーダル）上で完結して楽しめます。
 
-> このブランチ（`custom`）はフォーク側の改造版です。Docker 化、進行中ゲームの永続化（再起動復元）、曲データ自動生成、複数サーバー対応、リザルト OCR 連携（方式選択式＋手入力フォールバック）を追加しています。設定・ポイント・ランキングはサーバー（ギルド）ごとに分かれるため、複数サーバーへ同時に入れても混ざりません。
+> このブランチ（`custom`）はフォーク側の改造版で、自宅サーバーで運用する前提の構成です。docker compose で Bot 本体＋PostgreSQL＋SEKAI-calc（OCR用サイドカー）を常駐させます。必要メモリの目安は合計 1〜2GB 程度（SEKAI-calc の OCR モデル含む）です。進行中ゲームの永続化（再起動復元）、曲データ自動生成、複数サーバー対応、リザルト OCR 連携（手入力フォールバック付き）、ジャケット付き選曲カードも追加しています。設定・ポイント・ランキングはサーバー（ギルド）ごとに分かれるため、複数サーバーへ同時に入れても混ざりません。
 
 ---
 
@@ -135,8 +135,10 @@ cp .env.example .env
 | 変数 | 必須 | 説明 |
 | :--- | :---: | :--- |
 | `DISCORD_TOKEN` | ✅ | Discord Bot のトークン |
-| `SONGS_AUTO_UPDATE` |  | `1` で起動時に曲データを自動更新（既定は無効） |
-| `OCR_PROVIDER` |  | リザルト OCR の方式。`none`（既定・手入力のみ）/ `api` / `sekai-calc` |
+| `POSTGRES_PASSWORD` | ✅ | compose 内 PostgreSQL のパスワード |
+| `DATABASE_URL` | ✅ | PostgreSQL 接続先（compose 起動時は自動設定。直接実行時は必須） |
+| `SONGS_AUTO_UPDATE` |  | `1` で起動時に曲データを自動更新（compose 既定は有効） |
+| `OCR_PROVIDER` |  | リザルト OCR の方式。`sekai-calc`（compose 既定・同梱常駐）/ `api` / `none`（手入力のみ） |
 | `OCR_API_URL` |  | `api` の場合の接続先（既定 `https://nenelobo-calc.wamom.f5.si`） |
 | `OCR_API_KEY` |  | `api` の場合の API キー（ダッシュボードの「公開APIキー」カードで発行） |
 | `OCR_SEKAI_CALC_URL` |  | `sekai-calc` の場合の接続先（既定 `http://sekai-calc:5000`） |
@@ -167,13 +169,7 @@ docker compose up -d --build
 docker compose logs -f
 ```
 
-DB は `./data/community.db` に保存されます。停止は `docker compose down` です。詳しくは [docs/docker.md](docs/docker.md) を参照してください。
-
-OCR に SEKAI-calc を使う場合は、profile 付きで同梱サイドカーも起動します。
-
-```bash
-OCR_PROVIDER=sekai-calc docker compose --profile ocr up -d --build
-```
+ポイント・設定・ランキングは PostgreSQL（compose の `postgres` サービス、ボリューム `pgdata`）に保存されます。曲データ・進行中セッション等は `./data/community.db`、ジャケット画像キャッシュは `./data/assets/jackets/` です。SEKAI-calc も常駐サービスとして一緒に起動します。停止は `docker compose down` です。詳しくは [docs/docker.md](docs/docker.md) を参照してください。
 
 **直接 Python で実行**
 ```bash
@@ -181,10 +177,10 @@ pip install -r requirements.txt
 python main.py
 ```
 
-依存パッケージは `discord.py>=2.4.0,<3` / `python-dotenv>=1.0.0,<2` / `aiosqlite>=0.20.0,<1` です。
+依存パッケージは `requirements.txt` を参照してください。直接実行する場合も PostgreSQL と SEKAI-calc が別途必要で、`DATABASE_URL` 未設定では起動しません。
 
 起動すると自動で以下が実行されます。
-1. `data/community.db` の初期化と曲データ（`songs.json` 優先、無ければ `songs.csv`）の取り込み
+1. PostgreSQL のスキーマ初期化（SQLite に既存のポイント・設定があれば初回だけ移行）と、`data/community.db` の初期化・曲データ取り込み
 2. `cogs/` 配下の全 Cog の読み込みと、進行中ゲームの復元
 3. スラッシュコマンドの同期
 

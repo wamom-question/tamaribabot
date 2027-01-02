@@ -6,6 +6,13 @@ from discord.ext import commands
 from database.database import DB_PATH
 from database.config_store import ensure_config_table, get_config_value, set_config_values
 from database.guild_scope import claim_legacy_data, ensure_guild_schema
+from database.pg_store import (
+    database_url_configured,
+    pg_ensure_user_points_registered,
+    pg_get_player_points,
+    pg_ranking_rows,
+    pg_set_player_points,
+)
 
 SURVIVOR_BASE_VALUES: dict[str, float] = {
     "beginner": 5.0,
@@ -73,6 +80,8 @@ def _ensure_points_table(db_path=DB_PATH):
 
 
 def ensure_user_points_registered(guild_id: int, user_id: int, user_name: str, db_path=DB_PATH) -> float:
+    if database_url_configured():
+        return pg_ensure_user_points_registered(guild_id, user_id, user_name)
     _ensure_points_table(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -92,6 +101,8 @@ def ensure_user_points_registered(guild_id: int, user_id: int, user_name: str, d
 
 
 def get_player_points(guild_id: int, user_id: int, db_path=DB_PATH) -> float:
+    if database_url_configured():
+        return pg_get_player_points(guild_id, user_id)
     _ensure_points_table(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -106,6 +117,8 @@ def get_player_points(guild_id: int, user_id: int, db_path=DB_PATH) -> float:
 
 
 def set_player_points(guild_id: int, user_id: int, user_name: str, points: float, db_path=DB_PATH) -> float:
+    if database_url_configured():
+        return pg_set_player_points(guild_id, user_id, user_name, points)
     _ensure_points_table(db_path)
     val = round(max(0.0, float(points)), 2)
     conn = sqlite3.connect(db_path)
@@ -188,6 +201,9 @@ def calc_team_survivor_rating_gain(mode_type: str, eliminated_level: int) -> flo
 
 
 def build_points_ranking_embed(guild_id: int, db_path=DB_PATH) -> discord.Embed:
+    if database_url_configured():
+        rows = pg_ranking_rows(guild_id)
+        return _ranking_embed_from_rows(rows)
     _ensure_points_table(db_path)
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -201,7 +217,10 @@ def build_points_ranking_embed(guild_id: int, db_path=DB_PATH) -> discord.Embed:
     """, (int(guild_id),))
     rows = cursor.fetchall()
     conn.close()
+    return _ranking_embed_from_rows(rows)
 
+
+def _ranking_embed_from_rows(rows) -> discord.Embed:
     embed = discord.Embed(
         title="🏆 たまり場ポイント ランキング TOP10 🏆",
         description="たまり場ポイントが 0 pts を超えるメンバーの上位10名です。",
